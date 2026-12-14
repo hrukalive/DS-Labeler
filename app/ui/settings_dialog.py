@@ -93,7 +93,6 @@ class LangPage(QWidget):
             return
         p.main_lang = self.cb_main.currentData() or p.main_lang
         p.global_phonemes = self.ed_global.text().split() or list(DEFAULT_GLOBAL_PHONEMES)
-        p.save()
 
 
 class SpecPage(QWidget):

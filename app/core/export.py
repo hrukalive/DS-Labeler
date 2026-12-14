@@ -16,6 +16,7 @@ from core.edit import word_phone_groups
 from core.notes import Note
 from core.paths import lang_dict
 from core.phonemes import PhonemeClassifier
+from core.recording import cache_matches
 from core.sentence import SentenceData
 from engine.onnx_util import resample
 
@@ -186,14 +187,15 @@ def _write_rows(path, rows):
 
 def write_csv(out_path: pathlib.Path, items: list, classifier,
               warnings_out: dict | None = None) -> pathlib.Path:
-    """翻新工程只导出新 CSV。"""
+    """校验并导出选中的句子。"""
     return _write_rows(pathlib.Path(out_path), _transcription_rows(items, classifier, warnings_out))
 
 
 def export_ds(out_dir: str | pathlib.Path, items: list[SentenceData],
               classifier: PhonemeClassifier, warnings_out: dict | None = None,
-              f0_dir: pathlib.Path | None = None, *, filename: str | None = None) -> pathlib.Path:
-    """每句一个 .ds。单句另存只改输出文件名，仍按原句名查找 F0。"""
+              f0_dir: pathlib.Path | None = None, *, filename: str | None = None,
+              wav_dir: pathlib.Path | None = None) -> pathlib.Path:
+    """每句一个 .ds。只有按原句名和 WAV 版本验证通过的 F0 才写入。"""
     out_dir = pathlib.Path(out_dir)
     if filename is not None and (len(items) != 1 or not valid_clip_name(filename)
                                  or not filename.lower().endswith(".ds")):
@@ -210,7 +212,8 @@ def export_ds(out_dir: str | pathlib.Path, items: list[SentenceData],
             raise ExportValidationError({name: [
                 "每个 ph_num 分组需由一个非连音音符开始，请修正连音或重新运行 GAME"]})
         segment = {"offset": 0.0, "text": row["ph_seq"], **row}
-        if f0_dir is not None and (cache := f0_dir / f"{name}.npz").is_file():
+        if (f0_dir is not None and wav_dir is not None
+                and cache_matches(cache := f0_dir / f"{name}.npz", wav_dir / f"{name}.wav")):
             from engine.f0 import load_f0
             f0, _, hop = load_f0(cache)
             segment["f0_seq"] = " ".join(f"{hz:.1f}" for hz in f0)

@@ -12,11 +12,9 @@
       ├── <句名>.json       # 每句编辑数据（音素/音符）
       ├── f0/<句名>.npz     # F0 缓存（RMVPE 结果）
       └── curve/<句名>.npz  # 口型缓存（R3MOE 结果）
-  导出数据集时输出 <所选文件夹>/<音色名>/raw/{wavs/*.wav, transcriptions.csv}（见 core/export.py）。
 
-二、翻新工程（旧数据集）：数据目录是**上游流水线的领地**，只读它，绝不往里写任何文件；
-  自己的工程文件与 F0 缓存落**软件根目录的 refurbish/**。
-  软件根/refurbish/
+二、翻新工程（旧数据集）：只读原始 CSV 和音频，工程随源数据目录移动。
+  transcriptions.csv 所在目录/refurbish/
   ├── <工程名>.refurbish.json    # 工程文件（记录数据目录地址 + 语言/进度）
   └── cache/<工程名>/
       ├── <句名>.json            # 每句编辑数据（人工改过的才落盘）
@@ -34,8 +32,10 @@ import json
 import os
 import pathlib
 from dataclasses import dataclass, field
+from uuid import uuid4
 
-from core.paths import APP_SETTINGS_FILE, REFURBISH_DIR, lang_dict
+from core.paths import APP_SETTINGS_FILE, lang_dict
+from core.storage import DamagedFile, read_json, write_json
 from core.phonemes import (
     LANGS, DEFAULT_GLOBAL_PHONEMES, DEFAULT_SYSTEMS,
     SYSTEMS, SymbolTypeTable, LanguageTable, PhonemeClassifier,
@@ -63,55 +63,65 @@ def detect_kind(root: pathlib.Path) -> str | None:
     root = pathlib.Path(root)
     if (root / "wav").is_dir() and (root / "TextGrid").is_dir():
         return KIND_STANDARD
-    for base in (root, root / "raw"):
-        if not base.is_dir():
-            continue
-        if not (base / "transcriptions.csv").exists():
-            continue
-        for wd in (base / "wavs", base / "wav", base):
-            if wd.is_dir() and any(wd.glob("*.wav")):
-                return KIND_REFURBISH
-    return None
-
-
-def refurbish_project_path(name: str) -> pathlib.Path:
-    return REFURBISH_DIR / f"{name}{REFURBISH_SUFFIX}"
-
-
-def unique_refurbish_name(root: pathlib.Path, base: str) -> str:
-    """翻新工程名去重：同名但指向**同一目录** → 复用；指向不同目录 → 加 `-2`/`-3`。"""
-    want = os.path.normcase(str(pathlib.Path(root).resolve()))
-    base = base or "project"
-    nm, k = base, 2
-    while True:
-        cand = refurbish_project_path(nm)
-        if not cand.exists():
-            return nm
-        try:
-            other = json.loads(cand.read_text(encoding="utf8")) or {}
-        except (OSError, ValueError):
-            return nm                       # 坏文件 → 用原名覆盖
-        if os.path.normcase(str(other.get("data_root") or "")) == want:
-            return nm                       # 同一目录 → 复用已有工程
-        nm, k = f"{base}-{k}", k + 1
+    from core.csv_io import detect_source
+    csv_path, _ = detect_source(root)
+    return KIND_REFURBISH if csv_path is not None else None
 
 
 def find_refurbish_project(root: pathlib.Path) -> "Project | None":
-    """软件根 `refurbish/` 下已有指向该数据目录的工程 → 返回它（避免重复建）。"""
-    if not REFURBISH_DIR.is_dir():
+    """按实际源 CSV 查找本地工程，目录移动或工程文件改名后仍可重用。"""
+    from core.csv_io import detect_source
+    csv_path, _ = detect_source(root)
+    if csv_path is None:
         return None
-    want = os.path.normcase(str(pathlib.Path(root).resolve()))
-    for f in sorted(REFURBISH_DIR.glob(f"*{REFURBISH_SUFFIX}")):
-        try:
-            data = json.loads(f.read_text(encoding="utf8")) or {}
-        except (OSError, ValueError):
-            continue
-        if os.path.normcase(str(data.get("data_root") or "")) == want:
-            try:
-                return Project.load(f)
-            except Exception:
-                return None
+    csv_path = csv_path.absolute()
+    folder = csv_path.parent / "refurbish"
+    for path in sorted(folder.glob(f"*{REFURBISH_SUFFIX}")):
+        project = Project._load_refurbish(path, csv_path)
+        if project is not None:
+            return project
+    # 没有匹配的工程时再查备份，以免误报改名后遗留的旧文件。
+    for backup in sorted(folder.glob(f"*{REFURBISH_SUFFIX}.bak")):
+        path = backup.with_suffix("")
+        if not path.exists():
+            return Project._load_refurbish(path, csv_path)
     return None
+
+
+def _validate_settings(data: dict) -> None:
+    if not data.keys() & {"name", "main_lang", "languages", "settings", "global_phonemes", "layout",
+                          "edited_sentences", "excluded", "pitch_excluded", "last_sentence", "data_root",
+                          "voice_name", "symbol_table", "uv_vocab"}:
+        raise ValueError("缺少有效的工程设置")
+    for key in ("edited_sentences", "edited", "excluded", "pitch_excluded",
+                "uv_vocab", "global_phonemes"):
+        values = data.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(s, str) for s in values):
+            raise ValueError(f"{key} 必须为字符串列表")
+    for key in ("name", "main_lang", "last_sentence", "symbol_table", "voice_name"):
+        if not isinstance(data.get(key, ""), str):
+            raise ValueError(f"{key} 必须为字符串")
+    if not isinstance(data.get("languages", {}), dict):
+        raise ValueError("语言配置无效")
+    for cfg in data.get("languages", {}).values():
+        if not isinstance(cfg, dict) or not all(isinstance(v, str) for v in cfg.values()):
+            raise ValueError("语言配置无效")
+
+
+def _validate_refurbish(data: dict) -> None:
+    from core.export import valid_clip_name
+    _validate_settings(data)
+    if not isinstance(data.get("data_root"), str) or not data["data_root"]:
+        raise ValueError("缺少数据目录 data_root")
+    if "name" in data and (not valid_clip_name(data["name"]) or data["name"].endswith((" ", "."))):
+        raise ValueError("翻新工程名无效")
+    for key in ("csv_rel", "wav_rel"):
+        path = pathlib.PureWindowsPath(data.get(key, ""))
+        if path.anchor or ".." in path.parts:
+            raise ValueError(f"{key} 必须位于数据目录内")
+    if "cache_id" in data and (not isinstance(data["cache_id"], str) or not data["cache_id"]):
+        raise ValueError("缓存标识无效")
+
 
 DEFAULT_UV_VOCAB = ["AP", "SP", "br", "sil"]
 
@@ -333,32 +343,27 @@ def settings_from_dict(st: dict | None) -> ProjectSettings:
     )
 
 
-def load_app_settings() -> tuple[ProjectSettings, dict]:
-    """读**软件级**设置（app_settings.json）→ (ProjectSettings, layout)。
+def _validate_preferences(data: dict) -> None:
+    if not isinstance(data.get("settings"), dict) or not isinstance(data.get("layout", {}), dict):
+        raise ValueError("界面设置或布局无效")
+    settings_from_dict(data["settings"])
 
-    文件不存在/损坏 → 内置默认（不报错，保证软件总能起来）。
-    """
-    if not APP_SETTINGS_FILE.exists():
-        return ProjectSettings(), {}
+
+def load_app_settings(*, strict: bool = False) -> tuple[ProjectSettings, dict]:
+    """主窗口可请求恢复损坏的偏好文件。读取工程时允许继续使用默认偏好。"""
     try:
-        data = json.loads(APP_SETTINGS_FILE.read_text(encoding="utf8")) or {}
-    except (OSError, ValueError):
+        data = read_json(APP_SETTINGS_FILE, optional=True, validate=_validate_preferences) or {}
+        return settings_from_dict(data.get("settings")), dict(data.get("layout") or {})
+    except DamagedFile:
+        if strict:
+            raise
         return ProjectSettings(), {}
-    return settings_from_dict(data.get("settings")), dict(data.get("layout") or {})
 
 
 def save_app_settings(settings: ProjectSettings, layout: dict | None = None) -> None:
     """写**软件级**设置到软件根目录（与任何工程无关，切换工程不影响）。"""
-    try:
-        APP_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        APP_SETTINGS_FILE.write_text(
-            json.dumps({"version": 1,
-                        "settings": settings_to_dict(settings),
-                        "layout": dict(layout or {})},
-                       ensure_ascii=False, indent=2),
-            encoding="utf8")
-    except OSError:
-        pass          # 只读目录等场景：不因存设置失败而打断使用
+    write_json(APP_SETTINGS_FILE, {"version": 1, "settings": settings_to_dict(settings),
+                                  "layout": dict(layout or {})}, validate=_validate_preferences)
 
 
 @dataclass
@@ -389,7 +394,12 @@ class Project:
     kind: str = KIND_STANDARD                        # "standard" | "refurbish"
     csv_rel: str = ""                                # 翻新：transcriptions.csv 相对 root 的路径
     wav_rel: str = ""                                # 翻新：wav 目录相对 root 的路径
-    voice_name: str = ""                             # 导出数据集时的音色名（记在工程里，下次预填）
+    voice_name: str = ""                             # 兼容旧工程的音色名
+    excluded: set[str] = field(default_factory=set)       # 未勾选「采用」的句名
+    pitch_excluded: set[str] = field(default_factory=set) # 未勾选「用于音高」的句名
+    _opened_file: pathlib.Path | None = field(default=None, repr=False)
+    _cache_id: str = field(default="", repr=False)
+    _source_index: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     # ---- 路径 ---------------------------------------------------------
     @property
@@ -397,10 +407,16 @@ class Project:
         return self.kind == KIND_REFURBISH
 
     @property
+    def dataset_dir(self) -> pathlib.Path:
+        csv_file = self.csv_file
+        return csv_file.parent if csv_file is not None else self.root
+
+    @property
     def project_file(self) -> pathlib.Path:
-        """工程文件：standard = `root/project.json`；refurbish = `ROOT/refurbish/<名>.refurbish.json`。"""
+        if self._opened_file is not None:
+            return self._opened_file
         if self.is_refurbish:
-            return refurbish_project_path(self.name)
+            return self.dataset_dir / "refurbish" / f"{self.name}{REFURBISH_SUFFIX}"
         return self.root / PROJECT_FILE
 
     @property
@@ -426,7 +442,7 @@ class Project:
     @property
     def work_dir(self) -> pathlib.Path:
         if self.is_refurbish:
-            return REFURBISH_DIR / REFURBISH_CACHE / self.name
+            return self.project_file.parent / REFURBISH_CACHE / self.name
         return self.root / WORK_DIR
 
     @property
@@ -435,7 +451,7 @@ class Project:
 
     @property
     def curve_dir(self) -> pathlib.Path:
-        """口型（R3MOE）缓存目录：标准工程 `<根>/.dsl/curve/`，翻新 `<软件根>/refurbish/cache/<名>/curve/`。"""
+        """口型（R3MOE）缓存目录。"""
         return self.work_dir / CURVE_DIR
 
     def wav_file(self, name: str) -> pathlib.Path:
@@ -462,25 +478,32 @@ class Project:
                     out[str(item["identifier"])] = item
         return out
 
-    @staticmethod
-    def diagnosis_score(metrics: dict | None) -> float | None:
-        """把四项 0-1 指标合成一个质量分（算术平均），无指标返回 None。"""
-        if not metrics:
-            return None
-        vals = [metrics.get(k) for k in
-                ("confidence", "determinacy", "monotonicity", "agreement")]
-        vals = [float(v) for v in vals if isinstance(v, (int, float))]
-        return sum(vals) / len(vals) if vals else None
-
     # ---- 句子清单 -----------------------------------------------------
+    @property
+    def source_version(self) -> tuple | None:
+        path = self.csv_file
+        if path is None:
+            return None
+        stat = path.stat()
+        return path, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    def _source_rows(self) -> dict[str, dict]:
+        from core.csv_io import read_csv_rows
+        version = self.source_version
+        if version is None:
+            return {}
+        index = self._source_index
+        if index is None or index[0] != version:
+            index = self._source_index = (version, read_csv_rows(self.csv_file))
+        return index[1]
+
     def list_sentences(self) -> list[str]:
         """句名列表，按名称排序。
 
         标准工程：已配对（wav + TextGrid 同名）的句；翻新工程：数据 csv 的 name 列。
         """
         if self.is_refurbish:
-            from core.csv_io import read_csv_names
-            return read_csv_names(self.csv_file) if self.csv_file else []
+            return list(self._source_rows())
         wavs = {p.stem for p in self.wav_dir.glob("*.wav")}
         tgs = {p.stem for p in self.tg_dir.glob("*.TextGrid")}
         names = sorted(wavs & tgs)
@@ -494,14 +517,19 @@ class Project:
         """
         if not self.is_refurbish or self.csv_file is None:
             return None
-        from core.csv_io import read_csv_items
-        for it in read_csv_items(self.csv_file):
-            if it.name == name:
-                return it
-        return None
+        from core.csv_io import parse_csv_row
+        row = self._source_rows().get(name)
+        return parse_csv_row(name, row) if row is not None else None
 
     def sentence_work_file(self, name: str) -> pathlib.Path:
         return self.work_dir / f"{name}.json"
+
+    def save_sentence(self, data: "SentenceData") -> None:
+        if not self.dataset_dir.is_dir():
+            raise FileNotFoundError(f"数据集目录不可用，未重新创建 {self.dataset_dir}")
+        if self.is_refurbish:
+            self._check_cache(initialize=True)
+        data.save(self.sentence_work_file(data.name))
 
     # ---- 分类器 -------------------------------------------------------
     def system_of(self, lang: str) -> str:
@@ -581,6 +609,8 @@ class Project:
             "symbol_table": self.symbol_table,
             "global_phonemes": self.global_phonemes,
             "edited_sentences": sorted(self.edited),
+            "excluded": sorted(self.excluded),
+            "pitch_excluded": sorted(self.pitch_excluded),
             "last_sentence": self.last_sentence,
             "voice_name": self.voice_name,
             "languages": {
@@ -610,34 +640,44 @@ class Project:
             "version": 1,
             "kind": KIND_REFURBISH,
             "name": self.name,
-            "data_root": str(self.root),
+            "data_root": ".." if self.project_file.parent.parent == self.root else str(self.root),
             "csv_rel": self.csv_rel,
             "wav_rel": self.wav_rel,
             "uv_vocab": self.uv_vocab,
         })
+        if self._cache_id:
+            d["cache_id"] = self._cache_id
         return d
 
-    def save(self) -> None:
-        self.f0_dir.mkdir(parents=True, exist_ok=True)      # 工作数据目录（含 f0/）
+    def _check_cache(self, *, initialize: bool = False) -> None:
+        """旧工程凭明确打开的工程文件关联缓存。新工程另有配对标识，随目录移动。"""
+        marker = self.work_dir / ".owner"
+        owner = read_json(marker, optional=True)
+        if owner is not None:
+            if not self._cache_id or owner.get("cache_id") != self._cache_id:
+                raise ValueError(f"缓存与工程不匹配，请检查 {marker} 和 {self.project_file}")
+        elif self._cache_id:
+            if self.work_dir.exists() and any(self.work_dir.iterdir()):
+                raise ValueError(f"无法确认缓存归属，已保留原文件，请检查 {self.work_dir}")
+            if initialize:
+                write_json(marker, {"cache_id": self._cache_id})
+
+    def save_progress(self) -> None:
+        """只更新工程进度和语言配置，不触碰界面偏好。"""
         if self.is_refurbish:
-            # 翻新：**绝不碰数据目录** —— 工程文件落软件根 refurbish/<名>.refurbish.json
-            self.project_file.parent.mkdir(parents=True, exist_ok=True)
-            self.project_file.write_text(
-                json.dumps(self._refurbish_dict(), ensure_ascii=False, indent=2),
-                encoding="utf8",
-            )
+            if self._cache_id:
+                self._check_cache()
+            write_json(self.project_file, self._refurbish_dict(), validate=_validate_refurbish)
         else:
-            self.root.mkdir(parents=True, exist_ok=True)
-            (self.root / PROJECT_FILE).write_text(
-                json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf8",
-            )
-            (self.root / SETTINGS_FILE).write_text(
-                json.dumps(self._lang_settings(), ensure_ascii=False, indent=2),
-                encoding="utf8",
-            )
-        # 界面设置 + 布局 → 软件根目录（跟着软件走，换工程不丢）
-        save_app_settings(self.settings, self.layout)
+            write_json(self.sidecar_file, self._lang_settings(), validate=_validate_settings)
+
+    def save(self) -> None:
+        if not self.is_refurbish:
+            write_json(self.project_file, self.to_dict(), validate=_validate_settings)
+        self.save_progress()
+        if self._cache_id:
+            self._check_cache(initialize=True)
+        self.f0_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def _langs_from(data: dict) -> dict[str, LanguageConfig]:
@@ -653,56 +693,63 @@ class Project:
         return langs
 
     @classmethod
+    def _load_refurbish(cls, path: pathlib.Path, source: pathlib.Path | None = None):
+        data = read_json(path, validate=_validate_refurbish)
+        name = data.get("name") or path.name[:-len(REFURBISH_SUFFIX)]
+        if not name.rstrip(". "):
+            raise ValueError(f"翻新工程名无效，请检查 {path}")
+        root = pathlib.Path(os.path.abspath(path.parent / data["data_root"]))
+        csv_rel = str(data.get("csv_rel") or "")
+        wav_rel = str(data.get("wav_rel") or "")
+        if not csv_rel or not wav_rel:      # 手改过的文件 → 按目录重新探测
+            from core.csv_io import detect_source
+            c, w = detect_source(root)
+            if c is not None and not csv_rel:
+                csv_rel = str(c.relative_to(root)).replace("\\", "/")
+            if w is not None and not wav_rel:
+                wav_rel = str(w.relative_to(root)).replace("\\", "/")
+        if source is not None and root / csv_rel != source:
+            return None
+        settings, layout = load_app_settings()
+        project = cls(
+            root=root,
+            name=name,
+            kind=KIND_REFURBISH,
+            _opened_file=path,
+            _cache_id=data.get("cache_id", ""),
+            csv_rel=csv_rel,
+            wav_rel=wav_rel,
+            main_lang=data.get("main_lang", ""),
+            languages=cls._langs_from(data),
+            symbol_table=data.get("symbol_table", ""),
+            global_phonemes=data.get(
+                "global_phonemes", list(DEFAULT_GLOBAL_PHONEMES)),
+            uv_vocab=data.get("uv_vocab", list(DEFAULT_UV_VOCAB)),
+            # `edited` 是旧版工程文件（旧键名）的兼容读法
+            edited=set(data.get("edited_sentences") or data.get("edited") or []),
+            excluded=set(data.get("excluded") or []),
+            pitch_excluded=set(data.get("pitch_excluded") or []),
+            last_sentence=data.get("last_sentence", ""),
+            voice_name=data.get("voice_name", ""),
+            layout=layout,
+            settings=settings,
+        )
+        project._check_cache(initialize=True)
+        return project
+
+    @classmethod
     def load(cls, path: pathlib.Path) -> "Project":
-        path = pathlib.Path(path)
+        path = pathlib.Path(path).absolute()
         # 翻新工程文件：`<名>.refurbish.json`（内容含数据目录地址）
-        if path.name.endswith(REFURBISH_SUFFIX):
-            data = json.loads(path.read_text(encoding="utf8")) or {}
-            root = pathlib.Path(str(data.get("data_root") or "."))
-            csv_rel = str(data.get("csv_rel") or "")
-            wav_rel = str(data.get("wav_rel") or "")
-            if not csv_rel or not wav_rel:      # 手改过的文件 → 按目录重新探测
-                from core.csv_io import detect_source
-                c, w = detect_source(root)
-                if c is not None and not csv_rel:
-                    csv_rel = str(c.relative_to(root)).replace("\\", "/")
-                if w is not None and not wav_rel:
-                    wav_rel = str(w.relative_to(root)).replace("\\", "/")
-            settings, layout = load_app_settings()
-            return cls(
-                root=root,
-                name=data.get("name") or path.name[:-len(REFURBISH_SUFFIX)],
-                kind=KIND_REFURBISH,
-                csv_rel=csv_rel,
-                wav_rel=wav_rel,
-                main_lang=data.get("main_lang", ""),
-                languages=cls._langs_from(data),
-                symbol_table=data.get("symbol_table", ""),
-                global_phonemes=data.get(
-                    "global_phonemes", list(DEFAULT_GLOBAL_PHONEMES)),
-                uv_vocab=data.get("uv_vocab", list(DEFAULT_UV_VOCAB)),
-                # `edited` 是旧版工程文件（旧键名）的兼容读法
-                edited=set(data.get("edited_sentences") or data.get("edited") or []),
-                last_sentence=data.get("last_sentence", ""),
-                voice_name=data.get("voice_name", ""),
-                layout=layout,
-                settings=settings,
-            )
-        root = path.parent if path.is_file() else path
+        if path.name.lower().endswith(REFURBISH_SUFFIX):
+            return cls._load_refurbish(path)
+        root = path.parent if path.is_file() or path.name.lower() == PROJECT_FILE else path
         cfg_path = root / PROJECT_FILE
-        if not cfg_path.exists():
-            raise FileNotFoundError(f"不是有效的 DS-Labeler 工程：{root}")
-        data = json.loads(cfg_path.read_text(encoding="utf8"))
+        data = read_json(cfg_path, validate=_validate_settings)
         # 语言等设置优先从 SETTINGS_FILE 读；**主语言必填**：文件里没写就读成空串，
         # 由界面在打开前强制补选（绝不静默当 zh）。
         # 音素系统无记忆时用内置默认（zh/ja 二分式…）。
-        side: dict = {}
-        sp = root / SETTINGS_FILE
-        if sp.exists():
-            try:
-                side = json.loads(sp.read_text(encoding="utf8")) or {}
-            except (OSError, ValueError):
-                side = {}
+        side = read_json(root / SETTINGS_FILE, optional=True, validate=_validate_settings) or {}
         # 界面设置 / 布局：**软件级**（app_settings.json）优先；
         # 文件还没生成时，回退读老工程里遗留的 project.json settings 段与侧车 layout
         # （一次性迁移：用户现存工程的自定义值不会丢）。
@@ -721,6 +768,8 @@ class Project:
                 "global_phonemes", data.get("global_phonemes", list(DEFAULT_GLOBAL_PHONEMES))),
             uv_vocab=data.get("uv_vocab", list(DEFAULT_UV_VOCAB)),
             edited=set(side.get("edited_sentences", []) or []),
+            excluded=set(side.get("excluded") or []),
+            pitch_excluded=set(side.get("pitch_excluded") or []),
             last_sentence=side.get("last_sentence", ""),
             voice_name=side.get("voice_name", ""),
             layout=layout,
@@ -733,11 +782,10 @@ class Project:
         """新建工程。kind 由调用方按**目录结构**判定（见 `detect_kind`）后传入。
 
         - standard：要求 root 下已有 wav/ 与 TextGrid/，文件都放工程文件夹里；
-        - refurbish：要求 root 下有 transcriptions.csv + wavs/，工程文件与 F0 缓存落软件根
-          `refurbish/`，**绝不往数据目录写任何东西**。
+        - refurbish：源 CSV 同目录的 refurbish/ 下保存工程和缓存。
         界面设置沿用**软件级**当下的设置（app_settings.json）。
         """
-        root = pathlib.Path(root)
+        root = pathlib.Path(root).absolute()
         assert main_lang in LANGS, f"主语言必须是 {LANGS} 之一"
         settings, layout = load_app_settings()
         if kind == KIND_REFURBISH:
@@ -745,17 +793,31 @@ class Project:
             csv_path, wav_dir = detect_source(root)
             if csv_path is None or wav_dir is None:
                 raise ValueError("翻新工程需要目录内有 transcriptions.csv 与 wavs/（或 wav/）")
+            existing = find_refurbish_project(csv_path)
+            if existing is not None:
+                return existing
+            if not name or name == root.name:
+                name = csv_path.parent.name or "project"
+            root = csv_path.parent
             p = cls(
-                root=root, name=unique_refurbish_name(root, name),
+                root=root, name=name, _cache_id=uuid4().hex,
                 main_lang=main_lang, kind=KIND_REFURBISH,
                 csv_rel=str(csv_path.relative_to(root)).replace("\\", "/"),
                 wav_rel=str(wav_dir.relative_to(root)).replace("\\", "/"),
                 settings=settings,
             )
+            _validate_refurbish(p._refurbish_dict())
+            if p.project_file.exists():
+                raise ValueError(f"工程文件已指向其他数据集，请检查 {p.project_file}")
+            p._check_cache()
         else:
             wav_dir, tg_dir = root / "wav", root / "TextGrid"
             if not wav_dir.is_dir() or not tg_dir.is_dir():
                 raise ValueError("工程文件夹内需要已有 wav/ 与 TextGrid/ 两个子文件夹")
+            if (root / PROJECT_FILE).exists() or (root / (PROJECT_FILE + ".bak")).exists():
+                return cls.load(root)
+            if read_json(root / SETTINGS_FILE, optional=True, validate=_validate_settings) is not None:
+                raise ValueError(f"找不到原工程，已保留现有设置文件，请检查 {root / SETTINGS_FILE}")
             p = cls(root=root, name=name, main_lang=main_lang,
                     kind=KIND_STANDARD, settings=settings)
         p.languages = {lang: LanguageConfig() for lang in LANGS}

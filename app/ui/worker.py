@@ -4,7 +4,7 @@
 
 - 队列式：可随时 enqueue（支持插队，优先处理当前选中的句子）
 - 标准工程：`<根>/.dsl/<句名>.json`（音素 + 音符）、`<根>/.dsl/f0/<句名>.npz`（F0）
-- 翻新工程：默认使用 csv 音符，只算 F0 → 缓存落软件根
+- 翻新工程：默认使用 csv 音符，只算 F0 → 缓存落数据集的
   `refurbish/cache/<工程名>/f0/<句名>.npz`
 - 手动重跑 GAME 时使用编辑快照，不读写缓存，由主线程决定是否采纳结果
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 import collections
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 
 import numpy as np
 import soundfile as sf
@@ -21,31 +22,66 @@ from PySide6.QtCore import QThread, Signal
 from core.curve import FPS as CURVE_FPS, MouthCurveExtractor, save_curve
 from core.edit import word_phone_counts
 from core.paths import GAME_MODEL_DIR, MOUTH_MODEL, RMVPE_MODEL
+from core.recording import cache_matches, file_version
 from core.sentence import SentenceData
+from core.storage import WRITE_LOCK, DamagedFile
 from core.textgrid_io import parse_textgrid, tier_items
 from engine.f0 import F0Extractor, save_f0
 from engine.game import GameNoteAligner
 from engine.onnx_util import last_provider
 
 
-class InferenceWorker(QThread):
-    sig_progress = Signal(str, int, int)      # 当前句名, 已完成, 总数
-    sig_sentence = Signal(str, object)        # 句名, SentenceData
-    sig_game = Signal(object, object)         # 输入快照, 重跑后的音符
-    sig_failed = Signal(str, str)             # 句名, 错误
-    sig_provider = Signal(str)                # 实际使用的推理设备
-    sig_idle = Signal(int)                    # 队列处理完毕，失败句数
+def _read_work(project, name):
+    try:
+        return SentenceData.load(project.sentence_work_file(name), name)
+    except FileNotFoundError:
+        return None
+
+
+def inference_ready(project, name: str) -> bool:
+    """分组已手动修改的句子必须由用户重跑 GAME，不进入自动补音符队列。"""
+    if not cache_matches(project.f0_dir / f"{name}.npz", project.wav_file(name)):
+        return False
+    if project.is_refurbish:
+        return True
+    try:
+        sd = _read_work(project, name)
+    except DamagedFile:
+        return False
+    return sd is not None and (bool(sd.notes) or sd.game_required)
+
+
+class Recording:
+    """绑定本次推理的工程与原始音频版本，排队的 Qt 回调也需再次确认。"""
+
+    def __init__(self, project, name):
+        self.project = project
+        self.path = project.wav_file(name)
+        try:
+            self.version = file_version(self.path)
+        except OSError:
+            self.version = ""
+
+    def current(self) -> bool:
+        try:
+            return self.version == file_version(self.path)
+        except OSError:
+            return False
+
+    def verify(self):
+        if not self.current():
+            raise OSError(f"录音已替换或不可用，未采用推理结果：{self.path}")
+
+
+class _ProjectWorker(QThread):
+    sig_progress = Signal(str, int, int, object)  # 当前句名, 已完成, 总数, 所属工程
+    sig_failed = Signal(str, str, object)     # 句名, 错误, Recording
 
     def __init__(self, project, parent=None):
         super().__init__(parent)
         self.project = project
-        self._queue: collections.deque[str | SentenceData] = collections.deque()
-        self._extractor: F0Extractor | None = None
-        self._aligner: GameNoteAligner | None = None
-        self._classifier = None
-        self._pool: ThreadPoolExecutor | None = None    # F0 侧线程（与 GAME 并行）
-        self._announced = False
-        self._warmed = False
+        self._queue: collections.deque[str | tuple[SentenceData, Recording]] = collections.deque()
+        self._lock = Lock()
         self._stop = False
         # run 已退出循环、线程尚未结束时插入的任务也要执行。
         self.finished.connect(self._start_pending)
@@ -57,37 +93,73 @@ class InferenceWorker(QThread):
         names = [n for n in names if n]
         if not names:
             return 0
-        if front:
-            for n in reversed(names):
-                if n in self._queue:
-                    self._queue.remove(n)
-                self._queue.appendleft(n)
-        else:
-            for n in names:
-                if n not in self._queue:
-                    self._queue.append(n)
-        self._stop = False
+        with self._lock:
+            if front:
+                for n in reversed(names):
+                    if n in self._queue:
+                        self._queue.remove(n)
+                    self._queue.appendleft(n)
+            else:
+                queued = {n for n in self._queue if isinstance(n, str)}
+                self._queue.extend(n for n in dict.fromkeys(names) if n not in queued)
+            self._stop = False
         self._start_pending()
         return len(names)
 
-    def rerun_game(self, data: SentenceData) -> None:
-        self._queue.appendleft(copy.deepcopy(data))
-        self._stop = False
-        self._start_pending()
+    def _jobs(self):
+        # 与 set_project 互斥，避免旧队列中的句名配上后打开的工程。
+        while True:
+            with self._lock:
+                if self._stop or not self._queue:
+                    return
+                job, project = self._queue.popleft(), self.project
+            if isinstance(job, str):
+                yield job, Recording(project, job)
+            else:
+                yield job
 
     def _start_pending(self) -> None:
         if self._queue and not self._stop and not self.isRunning():
             self.start()
 
     def stop(self) -> None:
-        self._stop = True
-        self._queue.clear()
+        with self._lock:
+            self._stop = True
+            self._queue.clear()
 
     def set_project(self, project) -> None:
-        """切换工程：清空队列、重置分类器（模型会话复用，无需重建）。"""
-        self._queue.clear()
-        self.project = project
+        with self._lock:
+            if self.project is not project:
+                self._queue.clear()
+                self.project = project
+
+    def busy(self) -> bool:
+        return self.isRunning()
+
+
+class InferenceWorker(_ProjectWorker):
+    sig_sentence = Signal(str, object, object)  # 句名, SentenceData, Recording
+    sig_game = Signal(object, object, object)   # 输入快照, 重跑后的音符, Recording
+    sig_provider = Signal(str)                 # 实际使用的推理设备
+    sig_idle = Signal(int, object)             # 队列处理完毕，失败句数, 所属工程
+
+    def __init__(self, project, parent=None):
+        super().__init__(project, parent)
+        self._extractor: F0Extractor | None = None
+        self._aligner: GameNoteAligner | None = None
         self._classifier = None
+        self._classifier_project = None
+        self._pool: ThreadPoolExecutor | None = None    # F0 侧线程（与 GAME 并行）
+        self._announced = False
+        self._warmed = False
+
+    def rerun_game(self, data: SentenceData) -> None:
+        # 手动重跑使用点击时的音素及录音，排队期间也可能换文件。
+        snapshot = (copy.deepcopy(data), Recording(self.project, data.name))
+        with self._lock:
+            self._queue.appendleft(snapshot)
+            self._stop = False
+        self._start_pending()
 
     def warmup(self) -> None:
         """预建会话 + 跑一次哑推理（打开工程后调用）。
@@ -101,19 +173,12 @@ class InferenceWorker(QThread):
         self._stop = False
         self.start()
 
-    def busy(self) -> bool:
-        return self.isRunning()
-
     def _is_cached(self, name: str) -> bool:
-        p = self.project
-        f0 = (p.f0_dir / f"{name}.npz").exists()
-        if p.is_refurbish:
-            # 翻新：音符直接取自 csv（不做 GAME）→ 只有 F0 需要缓存
-            return f0
-        return p.sentence_work_file(name).exists() and f0
+        return inference_ready(self.project, name)
 
     # ---- 线程主体 -----------------------------------------------------
     def run(self) -> None:
+        batch_project = self.project
         done = 0
         failed = 0
         self._warmed = True
@@ -121,35 +186,48 @@ class InferenceWorker(QThread):
         try:
             if not self._queue:
                 self._warmup()
-            while self._queue and not self._stop:
-                job = self._queue.popleft()
-                project = self.project
+            for job, context in self._jobs():
+                project = context.project
+                if project is not batch_project:
+                    batch_project = project
+                    done = failed = 0
                 if isinstance(job, SentenceData):
                     try:
-                        audio, sr = self._read_wav(project.wav_file(job.name))
-                        notes, _ = self._game_notes(audio, sr, job)
+                        context.verify()
+                        audio, sr = self._read_wav(context.path)
+                        notes, _ = self._game_notes(audio, sr, job, project)
+                        context.verify()
                         if self.project is project and not self._stop:
-                            self.sig_game.emit(job, notes)
+                            self.sig_game.emit(job, notes, context)
                     except Exception as e:
                         if self.project is project and not self._stop:
-                            self.sig_failed.emit(job.name, f"GAME: {e}")
+                            self.sig_failed.emit(job.name, f"GAME: {e}", context)
                     continue
                 name = job
                 try:
-                    sd = self._process(name)
+                    sd = self._process(name, context)
+                    context.verify()
+                    if not project.is_refurbish and not sd.notes and not sd.game_required:
+                        # 推理期间人工保存过新边界，下一次使用最新工作文件。
+                        with self._lock:
+                            if self.project is project and not self._stop and name not in self._queue:
+                                self._queue.appendleft(name)
+                        continue
                     if self.project is project and not self._stop:
-                        self.sig_sentence.emit(name, sd)
+                        self.sig_sentence.emit(name, sd, context)
                 except Exception as e:  # 单句失败不拖垮整批
-                    failed += 1
                     if self.project is project and not self._stop:
-                        self.sig_failed.emit(name, f"{type(e).__name__}: {e}")
+                        failed += 1
+                        self.sig_failed.emit(name, f"{type(e).__name__}: {e}", context)
+                if self.project is not project or self._stop:
+                    continue
                 done += 1
-                self.sig_progress.emit(name, done, done + len(self._queue))
+                self.sig_progress.emit(name, done, done + len(self._queue), project)
         finally:
             self._pool.shutdown(wait=True)
             self._pool = None
-        if done:                       # 空队列（warmup 用）不发「预处理完成」
-            self.sig_idle.emit(failed)
+        if done and batch_project is self.project and not self._stop:
+            self.sig_idle.emit(failed, batch_project)
 
     def _warmup(self) -> None:
         """预建会话 + 哑推理。`_stop`（用户关窗）时立刻放弃，别拖着进程退出。"""
@@ -171,35 +249,30 @@ class InferenceWorker(QThread):
             pass                       # 哑推理失败无所谓，真推理时再报
 
     # ---- 单句处理 -----------------------------------------------------
-    def _process(self, name: str) -> SentenceData:
-        proj = self.project
-        wav_path = proj.wav_file(name)
+    def _process(self, name: str, context: Recording | None = None) -> SentenceData:
+        context = context or Recording(self.project, name)
+        proj = context.project
+        wav_path = context.path
         work_path = proj.sentence_work_file(name)
         f0_path = proj.f0_dir / f"{name}.npz"
 
-        sd: SentenceData | None = None
-        modified = work_path.stat().st_mtime_ns if work_path.exists() else None
-        if modified is not None:
-            try:
-                sd = SentenceData.load(work_path, name)
-            except Exception:
-                sd = None
-
+        sd = _read_work(proj, name)
+        need_f0 = not cache_matches(f0_path, wav_path)
         if proj.is_refurbish:
             # 翻新：音符直接取自 csv（不做 GAME 推理），只需补 F0
             if sd is None:
                 sd = proj.source_sentence(name) or SentenceData(name=name, phones=[], notes=[])
-            if not f0_path.exists():
+            if need_f0:
                 audio, sr = self._read_wav(wav_path)
                 self._ensure_models()
-                self._f0_to_cache(audio, sr, f0_path)
+                self._f0_to_cache(audio, sr, f0_path, context)
             return sd
 
-        need_notes = sd is None or not sd.notes
-        need_f0 = not f0_path.exists()
+        need_notes = sd is None or (not sd.notes and not sd.game_required)
         if not need_notes and not need_f0:
             return sd
 
+        before = sd.to_dict() if sd is not None else None
         audio, sr = self._read_wav(wav_path)
         if sd is None:
             tg = parse_textgrid(proj.tg_dir / f"{name}.TextGrid")
@@ -212,28 +285,33 @@ class InferenceWorker(QThread):
         fut = None
         if need_f0:
             if self._pool is not None:
-                fut = self._pool.submit(self._f0_to_cache, audio, sr, f0_path)
+                fut = self._pool.submit(self._f0_to_cache, audio, sr, f0_path, context)
             else:                      # 非 run() 上下文（测试）→ 同步兜底
-                self._f0_to_cache(audio, sr, f0_path)
+                self._f0_to_cache(audio, sr, f0_path, context)
         try:
             if need_notes:
-                sd.notes, sd.ph_num = self._game_notes(audio, sr, sd)
+                sd.notes, sd.ph_num = self._game_notes(audio, sr, sd, proj)
                 sd.game_required = False
-                # 推理期间可能已自动保存了编辑结果，不能用旧边界覆盖。
-                current = work_path.stat().st_mtime_ns if work_path.exists() else None
-                if self.project is proj and current == modified:
-                    sd.save(work_path)
-                elif current is not None:
-                    return SentenceData.load(work_path, name)
+                # 用同一把写锁检查内容并保存，粗粒度时间戳不能区分连续两次保存。
+                with WRITE_LOCK:
+                    if self.project is proj and not self._stop:
+                        current = _read_work(proj, name)
+                        if current is not None and current.to_dict() != before:
+                            return current
+                        if current is None and before is not None:
+                            raise FileNotFoundError(work_path)
+                        context.verify()
+                        proj.save_sentence(sd)
         finally:
             # GAME 失败时也等 F0 落盘，让主窗口在收到失败通知时能加载曲线。
             if fut is not None:
                 fut.result()
         return sd
 
-    def _f0_to_cache(self, audio: np.ndarray, sr: int, f0_path) -> None:
+    def _f0_to_cache(self, audio: np.ndarray, sr: int, f0_path, context) -> None:
         f0, uv = self._extractor.extract(audio, sr)
-        save_f0(f0_path, f0, uv)
+        context.verify()
+        save_f0(f0_path, f0, uv, version=context.version)
 
     def _read_wav(self, path) -> tuple[np.ndarray, int]:
         x, sr = sf.read(str(path), dtype="float32", always_2d=True)
@@ -252,11 +330,12 @@ class InferenceWorker(QThread):
         if (game_only or not self.project.is_refurbish) and self._aligner is None:
             self._aligner = GameNoteAligner(GAME_MODEL_DIR, prefer_gpu=True)
 
-    def _game_notes(self, audio: np.ndarray, sr: int, sd: SentenceData):
+    def _game_notes(self, audio: np.ndarray, sr: int, sd: SentenceData, project):
         ph_num = sd.ph_num
         if not ph_num:
-            if self._classifier is None:
-                self._classifier = self.project.make_classifier()
+            if self._classifier_project is not project:
+                self._classifier = project.make_classifier()
+                self._classifier_project = project
             ph_num = self._classifier.compute_ph_num(
                 [m for _, _, m in sd.phones], word_phone_counts(sd.phones, sd.words))
         if not ph_num or min(ph_num) <= 0 or sum(ph_num) != len(sd.phones):
@@ -264,8 +343,8 @@ class InferenceWorker(QThread):
         self._ensure_models(game_only=True)
         notes = self._aligner.align(
             audio, sr, sd.phones, ph_num,
-            uv_vocab=set(self.project.uv_vocab),
-            lang=self.project.main_lang,
+            uv_vocab=set(project.uv_vocab),
+            lang=project.main_lang,
         )
         if not notes:
             raise ValueError("GAME 未生成音符")
@@ -275,7 +354,7 @@ class InferenceWorker(QThread):
         return notes, ph_num
 
 
-class MouthCurveWorker(QThread):
+class MouthCurveWorker(_ProjectWorker):
     """后台计算**口型曲线**（R3MOE）：逐句推理 → 落缓存 `<curve_dir>/<句名>.npz` → 回传主线程。
 
     与 InferenceWorker 分开的原因：口型是**独立可关的面板**，默认不开；开了才建会话/算缓存，
@@ -287,82 +366,52 @@ class MouthCurveWorker(QThread):
     走 **CPU**：小模型（约 40MB）+ 双层 BiLSTM，CPU 足够；也避免和 GAME 抢 DML 显存。
     """
 
-    sig_progress = Signal(str, int, int)      # 当前句名, 已完成, 总数
-    sig_curve = Signal(str, object, float)    # 句名, np.ndarray, fps
-    sig_failed = Signal(str, str)             # 句名, 错误
-    sig_idle = Signal()                       # 队列处理完毕
-
-    def __init__(self, project, parent=None):
-        super().__init__(parent)
-        self.project = project
-        self._queue: collections.deque[str] = collections.deque()
-        self._stop = False
-
-    # ---- 队列管理（主线程调用） ---------------------------------------
-    def enqueue(self, names, front: bool = False, skip_cached: bool = True) -> int:
-        names = [n for n in names if n]
-        if skip_cached:
-            names = [n for n in names if not self._is_cached(n)]
-        if not names:
-            return 0
-        if front:
-            for n in reversed(names):
-                if n in self._queue:
-                    self._queue.remove(n)
-                self._queue.appendleft(n)
-        else:
-            for n in names:
-                if n not in self._queue:
-                    self._queue.append(n)
-        self._stop = False
-        if not self.isRunning():
-            self.start()
-        return len(names)
-
-    def stop(self) -> None:
-        self._stop = True
-        self._queue.clear()
-
-    def set_project(self, project) -> None:
-        self._queue.clear()
-        self.project = project
-
-    def busy(self) -> bool:
-        return self.isRunning()
-
-    def _curve_path(self, name: str):
-        return self.project.curve_dir / f"{name}.npz"
+    sig_curve = Signal(str, object, float, object)  # 句名, np.ndarray, fps, Recording
+    sig_idle = Signal(object)                  # 队列处理完毕, 所属工程
 
     def _is_cached(self, name: str) -> bool:
-        return self._curve_path(name).exists()
+        p = self.project
+        return cache_matches(p.curve_dir / f"{name}.npz", p.wav_file(name), kind="curve")
 
     # ---- 线程主体 -----------------------------------------------------
     def run(self) -> None:
+        batch_project = self.project
         done = 0
         extractor = MouthCurveExtractor(MOUTH_MODEL)
         if not extractor.available():
             # 权重缺失（用户未自备）：报一次就好，别逐句刷错
-            self.sig_failed.emit(self._queue[0] if self._queue else "",
-                                 f"缺少口型模型权重: {MOUTH_MODEL}")
-            self._queue.clear()
-            self.sig_idle.emit()
+            with self._lock:
+                name = self._queue[0] if self._queue else ""
+                project = self.project
+                self._queue.clear()
+            self.sig_failed.emit(name, f"缺少口型模型权重: {MOUTH_MODEL}", Recording(project, name))
+            self.sig_idle.emit(project)
             return
-        while self._queue and not self._stop:
-            name = self._queue.popleft()
+        for name, context in self._jobs():
+            if context.project is not batch_project:
+                batch_project = context.project
+                done = 0
             try:
-                curve = self._process(name, extractor)
-                self.sig_curve.emit(name, curve, CURVE_FPS)
+                curve = self._process(name, extractor, context)
+                if context.project is self.project and not self._stop:
+                    self.sig_curve.emit(name, curve, CURVE_FPS, context)
             except Exception as e:              # 单句失败不拖垮整批
-                self.sig_failed.emit(name, f"{type(e).__name__}: {e}")
+                if context.project is self.project and not self._stop:
+                    self.sig_failed.emit(name, f"{type(e).__name__}: {e}", context)
+            if context.project is not self.project or self._stop:
+                continue
             done += 1
-            self.sig_progress.emit(name, done, done + len(self._queue))
-        if done:
-            self.sig_idle.emit()
+            self.sig_progress.emit(name, done, done + len(self._queue), batch_project)
+        if done and batch_project is self.project and not self._stop:
+            self.sig_idle.emit(batch_project)
 
-    def _process(self, name: str, extractor: MouthCurveExtractor) -> np.ndarray:
-        wav_path = self.project.wav_file(name)
-        x, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
+    def _process(self, name: str, extractor: MouthCurveExtractor,
+                 context: Recording | None = None) -> np.ndarray:
+        context = context or Recording(self.project, name)
+        path = context.project.curve_dir / f"{name}.npz"
+        x, sr = sf.read(str(context.path), dtype="float32", always_2d=True)
         x = x.mean(axis=1) if x.shape[1] > 1 else x[:, 0]
         curve = extractor.extract(np.ascontiguousarray(x, dtype=np.float32), int(sr))
-        save_curve(self._curve_path(name), curve, CURVE_FPS)
+        context.verify()
+        save_curve(path, curve, CURVE_FPS, version=context.version)
         return curve

@@ -86,6 +86,8 @@ QListWidget::item { padding: 3px 6px; }
 QListWidget::item:selected { background: #3a6ec8; color: #ffffff; }
 QListWidget::item:hover { background: #2c2f3a; }
 
+QTreeWidget::indicator:unchecked { background: #20222a; border: 1px solid #7c8393; border-radius: 2px; }
+
 QLabel { color: #cfd3da; }
 QLabel#tierBar { background: #20222a; color: #d2d6dc; padding: 4px 8px;
                  border-bottom: 1px solid #2c2f38; }

@@ -2,8 +2,7 @@
 """
 翻新工程 csv 读写：`transcriptions.csv` ↔ SentenceData。
 
-翻新工程的数据目录是**上游流水线的领地**，本工具**只读**它（不往目录里写任何东西），
-自己的工程文件与 F0 缓存一律落在软件根目录的 `refurbish/`（见 core.project）。
+只读源 CSV 和音频，工程文件与缓存保存在 CSV 同目录下的 `refurbish/`。
 
   - 输入：一个数据目录（自动探测 `wavs/` 或 `wav/` 或根下 *.wav + `transcriptions.csv`）
   - word_num 和 ph_num 分别描述词与音符组所辖的音素数，两者的分界可以不同。
@@ -59,15 +58,21 @@ def make_classifier(main_lang: str = "zh"):
 
 
 def detect_source(root: pathlib.Path) -> tuple[pathlib.Path | None, pathlib.Path | None]:
-    """在目录中探测 (transcriptions.csv, wav 目录)。支持 `raw/` 一层嵌套。"""
+    """接受源 CSV、数据目录或其上一级，CSV 和音频必须来自同一个数据目录。"""
     root = pathlib.Path(root)
-    for base in (root, root / "raw"):
-        if not base.is_dir():
+    if root.is_file():
+        if root.name.lower() != "transcriptions.csv":
+            return None, None
+        candidates = (root,)
+    else:
+        candidates = (root / "transcriptions.csv", root / "raw" / "transcriptions.csv")
+    for csv_path in candidates:
+        if not csv_path.is_file():
             continue
-        c = base / "transcriptions.csv"
+        base = csv_path.parent
         for wd in (base / "wavs", base / "wav", base):
-            if wd.is_dir() and any(wd.glob("*.wav")):
-                return (c if c.exists() else None), wd
+            if wd.is_dir() and any(wav.is_file() for wav in wd.glob("*.wav")):
+                return csv_path, wd
     return None, None
 
 
@@ -81,10 +86,14 @@ def _named_rows(f):
         yield name, row
 
 
-def read_csv_names(csv_path: pathlib.Path) -> list[str]:
-    """只读 csv 的 name 列（列表刷新用，避免整表重新解析）。"""
+def read_csv_rows(csv_path: pathlib.Path) -> dict[str, dict]:
+    """按原顺序索引源行，编辑时再解析成各自独立的 SentenceData。"""
     with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
-        return [name for name, _ in _named_rows(f)]
+        return dict(_named_rows(f))
+
+
+def read_csv_names(csv_path: pathlib.Path) -> list[str]:
+    return list(read_csv_rows(csv_path))
 
 
 def _durations(row, name, field, size):
@@ -107,42 +116,42 @@ def _counts(row, name, field, phone_count):
     return counts
 
 
-def read_csv_items(csv_path: pathlib.Path) -> list:
+def read_csv_items(csv_path: pathlib.Path, *, excluded=()) -> list:
     """读旧数据集 csv → SentenceData 列表（phones 由 ph_seq/ph_dur 累积推区间）。
 
     note_seq 支持音分（`A#3+30`）与 `rest`；note_slur 缺失时按 0 处理。
     """
+    return [parse_csv_row(name, row) for name, row in read_csv_rows(csv_path).items()
+            if name not in excluded]
+
+
+def parse_csv_row(name: str, row: dict):
     from core.notes import Note
     from core.sentence import SentenceData
 
-    out = []
-    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
-        for name, row in _named_rows(f):
-            ph = (row.get("ph_seq") or "").split()
-            durs = _durations(row, name, "ph_dur", len(ph))
-            phones, t = [], 0.0
-            for m, d in zip(ph, durs):
-                phones.append((t, t + d, m))
-                t += d
-            ph_num = _counts(row, name, "ph_num", len(ph))
-            word_num = _counts(row, name, "word_num", len(ph))
-            word_seq = (row.get("word_seq") or "").split()
-            if len(word_seq) != len(word_num):
-                raise ValueError(f"{name}: word_seq 与 word_num 长度不一致")
-            words = group_intervals(phones, word_num, word_seq)
-            nseq = (row.get("note_seq") or "").split()
-            ndur = _durations(row, name, "note_dur", len(nseq))
-            nslur = (row.get("note_slur") or "").split()
-            if nslur and (len(nslur) != len(nseq) or set(nslur) - {"0", "1"}):
-                raise ValueError(f"{name}: note_slur 需要 {len(nseq)} 个 0 或 1")
-            notes, t = [], 0.0
-            for i, (tok, d) in enumerate(zip(nseq, ndur)):
-                midi, rest = parse_note_token(tok)
-                if midi is None:                      # 无法解析 → 当休止，保证时间轴完整
-                    midi, rest = 0.0, True
-                slur = nslur[i] == "1" if nslur else False
-                notes.append(Note(t, t + d, midi, slur=slur, rest=rest))
-                t += d
-            out.append(SentenceData(name=name, phones=phones, notes=notes,
-                                    words=words, ph_num=ph_num))
-    return out
+    ph = (row.get("ph_seq") or "").split()
+    durs = _durations(row, name, "ph_dur", len(ph))
+    phones, t = [], 0.0
+    for m, d in zip(ph, durs):
+        phones.append((t, t + d, m))
+        t += d
+    ph_num = _counts(row, name, "ph_num", len(ph))
+    word_num = _counts(row, name, "word_num", len(ph))
+    word_seq = (row.get("word_seq") or "").split()
+    if len(word_seq) != len(word_num):
+        raise ValueError(f"{name}: word_seq 与 word_num 长度不一致")
+    words = group_intervals(phones, word_num, word_seq)
+    nseq = (row.get("note_seq") or "").split()
+    ndur = _durations(row, name, "note_dur", len(nseq))
+    nslur = (row.get("note_slur") or "").split()
+    if nslur and (len(nslur) != len(nseq) or set(nslur) - {"0", "1"}):
+        raise ValueError(f"{name}: note_slur 需要 {len(nseq)} 个 0 或 1")
+    notes, t = [], 0.0
+    for i, (tok, d) in enumerate(zip(nseq, ndur)):
+        midi, rest = parse_note_token(tok)
+        if midi is None:                      # 无法解析 → 当休止，保证时间轴完整
+            midi, rest = 0.0, True
+        slur = nslur[i] == "1" if nslur else False
+        notes.append(Note(t, t + d, midi, slur=slur, rest=rest))
+        t += d
+    return SentenceData(name=name, phones=phones, notes=notes, words=words, ph_num=ph_num)

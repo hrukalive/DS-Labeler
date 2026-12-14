@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 主窗口：
-  菜单栏（工程：新建/打开/最近/保存/导出/回写 ＋ 编辑 ＋ 工具 ＋ 视图 ＋ 设置 ＋ 帮助）
+  菜单栏（工程：新建/打开/最近/保存/导出 ＋ 编辑 ＋ 工具 ＋ 视图 ＋ 设置 ＋ 帮助）
   （工具栏已整条去掉：撤销重做在编辑菜单、推理与批量替换在工具菜单、配色在视图→频谱配色）
   + 顶部层信息栏：显示当前句、时长、选中音素/音符的详细信息
   + 左侧句子列表 │ 右侧多面板 QSplitter（波形 / 钢琴卷帘 / 口型 / mel 频谱，均可拖拽调整）
@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import datetime
 import pathlib
-import re
+from dataclasses import replace
+from time import monotonic
 
 import soundfile as sf
 from PySide6.QtCore import Qt, QTimer, QSettings, QPointF, QRectF, QSize
@@ -20,35 +21,36 @@ from PySide6.QtWidgets import (
     QMainWindow, QWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QHBoxLayout,
     QFileDialog, QMessageBox, QInputDialog, QSplitter, QProgressBar, QLabel,
     QLineEdit, QHeaderView, QAbstractItemView, QMenu, QToolButton, QPushButton, QGridLayout, QDialog,
+    QComboBox, QDialogButtonBox, QFormLayout, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
 )
 
 import ui.theme as th
 
-from core.csv_io import read_csv_items, write_csv
+from core.csv_io import write_csv
 from core.curve import FPS as CURVE_FPS, MouthCurveExtractor, load_curve, save_curve
 from core.edit import (EditModel, group_intervals, note_labels, seed_csv_groups,
                        sync_word_marks, word_phone_counts, word_phone_groups)
-from core.export import ExportValidationError, export_dataset, export_ds, unknown_report, valid_clip_name
-from core.paths import MOUTH_MODEL, lang_dict
+from core.export import ExportValidationError, export_ds, valid_clip_name
+from core.paths import APP_SETTINGS_FILE, MOUTH_MODEL, lang_dict
 from core.phonemes import LANGS
 from core.project import (
     DEFAULT_COLORS, KIND_REFURBISH, PANE_KEYS, PROJECT_FILE, REFURBISH_SUFFIX, Project,
     detect_kind, find_refurbish_project, load_app_settings, save_app_settings,
 )
+from core.recording import cache_matches
 from core.sentence import SentenceData
+from core.storage import DamagedFile
 from core.spectrogram import CMAP_LABELS, CMAPS, DEFAULT_CMAP, SpecData, spec_from_audio
 from core.textgrid_io import parse_textgrid, tier_items, write_edited_textgrid
 from engine.f0 import load_f0
 from ui.audio import AudioEngine
 from ui.settings_dialog import SettingsDialog
 from ui.views import CurveCanvas, SpectroRollView, TierBar, ViewState, WaveformView
-from ui.worker import InferenceWorker, MouthCurveWorker
+from ui.worker import InferenceWorker, MouthCurveWorker, inference_ready
 
-BUILD = "2026.12.13-r51"    # 版本指纹（启动日志可见；改动未生效时先核对这个）
+BUILD = "2026.12.13-r53"    # 版本指纹（启动日志可见；改动未生效时先核对这个）
 
 RECENT_MAX = 12
-
-_EXPORT_AUDIO_DIR = "wavs"   # 数据集里音频子目录名（与既有数据集/上游 build_dataset 一致）
 
 # 面板显隐：面板 key → 软件级设置字段 / 界面标题（「显示」菜单与 设置→「面板」页共用）
 _PANEL_ATTR = {"wave": "wave_panel", "roll": "roll_panel",
@@ -57,19 +59,41 @@ _PANEL_TITLE = {"wave": "波形面板", "roll": "钢琴卷帘",
                 "curve": "口型面板", "spec": "频谱窗"}
 
 # 句子列表的列（资源管理器式「详细信息」视图）：
-# 默认只显示 名称 + 质量分；五个细分指标在表头右键勾选后才加载（默认不读这些字段）。
+# 默认显示名称和两项导出选择，五个诊断指标可在表头右键勾选。
 _LIST_COLS = (
     ("name", "名称"),
-    ("score", "质量分"),
+    ("excluded", "采用"),
+    ("pitch_excluded", "用于音高"),
     ("confidence", "置信度"),
     ("determinacy", "确定性"),
     ("monotonicity", "单调性"),
     ("agreement", "一致性"),
     ("num_skipped_tokens", "跳过数"),
 )
-_LIST_METRICS = ("confidence", "determinacy", "monotonicity",
-                 "agreement", "num_skipped_tokens")
-_LIST_DEFAULT_VISIBLE = {"name", "score"}
+_ADOPT_COL, _PITCH_COL = 1, 2
+
+
+class _SentenceHeader(QHeaderView):
+    def sectionSizeFromContents(self, col):
+        size = super().sectionSizeFromContents(col)
+        # Qt 默认给每列都预留排序箭头，复选框列只在排序时留出这段宽度。
+        if col in (_ADOPT_COL, _PITCH_COL) and col != self.sortIndicatorSection():
+            size.setWidth(self.fontMetrics().horizontalAdvance(_LIST_COLS[col][1]) + 8)
+        return size
+
+
+class _CenteredCheckDelegate(QStyledItemDelegate):
+    def _centered(self, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.rect = QStyle.alignedRect(opt.direction, Qt.AlignCenter, self.sizeHint(opt, index), opt.rect)
+        return opt
+
+    def paint(self, painter, option, index):
+        option.widget.style().drawPrimitive(QStyle.PE_PanelItemViewItem, option, painter, option.widget)
+        super().paint(painter, self._centered(option, index), index)
+
+    def editorEvent(self, event, model, option, index):
+        return super().editorEvent(event, model, self._centered(option, index), index)
 
 
 def _panel_visibility(st) -> dict[str, bool]:
@@ -78,11 +102,6 @@ def _panel_visibility(st) -> dict[str, bool]:
     if st is None:
         return {k: True for k in _PANEL_ATTR}
     return {k: bool(getattr(st, attr, True)) for k, attr in _PANEL_ATTR.items()}
-
-
-def _safe_name(name: str) -> str:
-    """把用户输入的名字清成可用作文件夹名（去掉路径分隔符与 Windows 非法字符）。"""
-    return re.sub(r'[\\/:*?"<>|]', "_", (name or "").strip())
 
 
 def _bare_phone(token: str) -> str:
@@ -127,6 +146,7 @@ class MainWindow(QMainWindow):
         # 音素搜索：每句的音素序列缓存（工作文件优先，其次源 TextGrid / csv）；
         # 打开/切换工程时清空。只有点搜索（或 Enter）时才真正解析文件。
         self._phone_lists: dict[str, list[str]] = {}
+        self._search_version = None
         # 句子列表排序（详细信息视图：点表头切换升降序）
         self._sort_key: str = "name"
         self._sort_desc: bool = False
@@ -141,11 +161,30 @@ class MainWindow(QMainWindow):
         self._classifier = None                  # PhonemeClassifier（语言设置/标签用）
         self._settings = QSettings("DS-Labeler", "DS-Labeler")
         # 软件级设置 / 布局记忆（存软件根目录 app_settings.json，跨工程共用）
-        self.app_settings, self.app_layout = load_app_settings()
+        self._preferences_available = True
+        try:
+            self.app_settings, self.app_layout = load_app_settings(strict=True)
+        except DamagedFile as error:
+            try:
+                self._preferences_available = self._recover(error)
+                if not self._preferences_available:
+                    raise error
+                self.app_settings, self.app_layout = load_app_settings(strict=True)
+            except (OSError, ValueError) as e:
+                self._preferences_available = False
+                QMessageBox.warning(self, "无法读取界面设置", f"{e}\n本次使用默认设置，并保留原文件。")
+                self.app_settings, self.app_layout = load_app_settings()
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
         self._autosave_timer.setInterval(400)
         self._autosave_timer.timeout.connect(lambda: self._save_current(automatic=True))
+        self._save_deadline = None
+        self._progress_dirty = False
+        self._project_dirty = False
+        self._save_after_drag = False
+        self._initial_after_drag = None
+        self._save_warning = QLabel()
+        self.statusBar().addPermanentWidget(self._save_warning)
 
         self._build_ui()
         self._build_menu()
@@ -160,7 +199,7 @@ class MainWindow(QMainWindow):
         self._apply_wave_metrics()
         self._apply_colors()
         self._apply_curve_options()
-        self._apply_kind()             # 无工程时：层信息条按标准 3 行，导出/回写项置灰
+        self._apply_kind()             # 无工程时禁用导出
         self._restore_layout()
 
         # 空格 = 播放/停止（窗口级快捷键：不依赖面板焦点；
@@ -211,8 +250,9 @@ class MainWindow(QMainWindow):
         top_row.addWidget(self.search_btn)
         lv.addLayout(top_row)
         # 句子列表 = 资源管理器式「详细信息」视图：
-        #   表头点击排序（升降序切换）、右键勾选「添加项」、列宽可拖。
+        #   表头点击排序（升降序切换）、右键勾选「添加项」。
         self.list = QTreeWidget()
+        self.list.setHeader(_SentenceHeader(Qt.Horizontal, self.list))
         self.list.setColumnCount(len(_LIST_COLS))
         self.list.setHeaderLabels([t for _k, t in _LIST_COLS])
         self.list.setRootIsDecorated(False)
@@ -222,19 +262,27 @@ class MainWindow(QMainWindow):
         self.list.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.list.setSortingEnabled(False)       # 排序在重建时自己做（数值列按数值比）
         hdr = self.list.header()
+        hdr.setDefaultAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        hdr.setSectionsMovable(True)
         hdr.setSectionsClickable(True)
         hdr.setSortIndicatorShown(True)
         hdr.setStretchLastSection(False)
         hdr.setSectionResizeMode(0, QHeaderView.Stretch)
         for i in range(1, len(_LIST_COLS)):
             hdr.setSectionResizeMode(i, QHeaderView.ResizeToContents)
+        checks = _CenteredCheckDelegate(self.list)
+        for i in (_ADOPT_COL, _PITCH_COL):
+            hdr.moveSection(hdr.visualIndex(i), hdr.count() - 1)
+            self.list.headerItem().setTextAlignment(i, Qt.AlignCenter)
+            self.list.setItemDelegateForColumn(i, checks)
         hdr.sectionClicked.connect(self._on_header_clicked)
         hdr.setContextMenuPolicy(Qt.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._on_header_menu)
-        for i, (key, _t) in enumerate(_LIST_COLS):
-            self.list.setColumnHidden(i, key not in _LIST_DEFAULT_VISIBLE)
+        for i in range(_PITCH_COL + 1, len(_LIST_COLS)):
+            self.list.setColumnHidden(i, True)
         self._update_sort_indicator()
         self.list.itemSelectionChanged.connect(self._on_select_sentence)
+        self.list.itemChanged.connect(self._on_sentence_flag_changed)
         lv.addWidget(self.list, 1)
         nav = QHBoxLayout()
         nav.setContentsMargins(6, 6, 6, 2)
@@ -282,6 +330,7 @@ class MainWindow(QMainWindow):
         self.tier_bar.sig_tier_selected.connect(self._on_tier_item_selected)
         self.tier_bar.sig_viewport.connect(self._sync_viewport)
         self.tier_bar.sig_changed.connect(self._on_edited)
+        self.tier_bar.sig_drag_finished.connect(self._drag_finished)
         rv.addWidget(self.tier_bar)
 
         # 顺序：层信息栏（上）→ 波形（中）→ 钢琴卷帘 → 口型 → 频谱窗（下，可拉小）
@@ -318,6 +367,7 @@ class MainWindow(QMainWindow):
             v.sig_play_toggle.connect(self._toggle_play)
             v.sig_play_phoneme.connect(self._play_range)
             v.sig_changed.connect(self._on_edited)
+            v.sig_drag_finished.connect(self._drag_finished)
             v.sig_status.connect(lambda s: self.statusBar().showMessage(s))
             v.sig_selection.connect(self._on_view_selection)
             v.sig_viewport.connect(self._sync_viewport)
@@ -364,25 +414,25 @@ class MainWindow(QMainWindow):
         a_save.triggered.connect(self._save_project)
         m_proj.addAction(a_save)
         m_proj.addSeparator()
-        self.a_export = QAction("导出数据集…", self)
-        self.a_export.triggered.connect(self._export)
-        m_proj.addAction(self.a_export)
         self.a_export_csv = QAction("导出 CSV…", self)
-        self.a_export_csv.triggered.connect(self._export_csv)
+        self.a_export_csv.triggered.connect(lambda: self._export_csv())
         m_proj.addAction(self.a_export_csv)
+        self.a_pitch_csv = QAction("导出音高训练 CSV…", self)
+        self.a_pitch_csv.triggered.connect(lambda: self._export_csv(pitch=True))
+        m_proj.addAction(self.a_pitch_csv)
+        m_proj.addSeparator()
+        self.a_tg = QAction("导出当前句 TextGrid…", self)
+        self.a_tg.triggered.connect(self._export_current_tg)
+        m_proj.addAction(self.a_tg)
         self.a_current_ds = QAction("导出当前句 .ds 文件…", self)
         self.a_current_ds.triggered.connect(self._export_current_ds)
-        self.a_current_ds.setEnabled(False)
         m_proj.addAction(self.a_current_ds)
+        self.a_export_tg = QAction("批量导出 TextGrid…", self)
+        self.a_export_tg.triggered.connect(lambda: self._export_files("TextGrid"))
+        m_proj.addAction(self.a_export_tg)
         self.a_ds = QAction("批量导出 .ds 文件…", self)
         self.a_ds.triggered.connect(lambda: self._export_files("ds"))
         m_proj.addAction(self.a_ds)
-        self.a_export_tg = QAction("批量导出 TextGrid（words / phones）…", self)
-        self.a_export_tg.triggered.connect(lambda: self._export_files("TextGrid"))
-        m_proj.addAction(self.a_export_tg)
-        self.a_tg = QAction("回写 TextGrid…", self)
-        self.a_tg.triggered.connect(self._writeback_tg)
-        m_proj.addAction(self.a_tg)
         m_proj.addSeparator()
         a_quit = QAction("退出", self)
         a_quit.setShortcut("Ctrl+Q")
@@ -515,7 +565,7 @@ class MainWindow(QMainWindow):
             # 翻新工程的近项记的是 `<名>.refurbish.json` 文件 → 前缀标注类型，避免混淆
             tag = "翻新 · " if str(p).endswith(REFURBISH_SUFFIX) else ""
             act = QAction(f"{tag}{q.name}  —  {p}", self)
-            act.setEnabled(q.exists())
+            act.setEnabled(q.exists() or (bool(q.name) and q.with_name(q.name + ".bak").is_file()))
             act.triggered.connect(lambda _=False, qq=p: self._open_project_at(qq))
             self.m_recent.addAction(act)
         self.m_recent.addSeparator()
@@ -529,52 +579,26 @@ class MainWindow(QMainWindow):
         """新建工程：选文件夹 → 按**目录结构**判类型 → **手动**选主语言（不做任何猜测）。"""
         folder = QFileDialog.getExistingDirectory(
             self, "选择新工程文件夹（标准：wav/ + TextGrid/；翻新：transcriptions.csv + wavs/）")
-        if not folder:
-            return
-        root = pathlib.Path(folder)
-        if (root / PROJECT_FILE).exists():
-            QMessageBox.information(self, "已有工程", "该文件夹已是标准工程，将直接打开。")
+        if folder:
             self._open_project_at(folder)
-            return
-        existing = find_refurbish_project(root)
-        if existing is not None:
-            QMessageBox.information(self, "已有工程", "该文件夹已建过翻新工程，将直接打开。")
-            self._activate_project(existing)
-            return
-        kind = detect_kind(root)
-        if kind is None:
-            QMessageBox.warning(
-                self, "无法新建",
-                "无法识别工程类型：\n"
-                "· 标准工程需 wav/ 与 TextGrid/ 子文件夹；\n"
-                "· 翻新工程需 transcriptions.csv 与 wavs/（或 wav/）。")
-            return
-        proj = self._create_project_ask_lang(root, kind)
-        if proj is not None:
-            self._activate_project(proj)
 
     def _create_project_ask_lang(self, root: pathlib.Path, kind: str) -> Project | None:
         """手动选主语言后建工程（标准 / 翻新都问；绝不自动猜）。"""
         lang, ok = QInputDialog.getItem(self, "新建工程", "主语言：", list(LANGS), 0, False)
         if not ok:
             return None
-        try:
-            proj = Project.create(root, name=root.name, main_lang=lang, kind=kind)
-        except Exception as e:
-            QMessageBox.critical(self, "新建失败", str(e))
-            return None
+        proj = Project.create(root, name=root.name, main_lang=lang, kind=kind)
         label = "翻新" if kind == KIND_REFURBISH else "标准"
         self._log_static(proj, f"新建{label}工程（主语言 {lang}）")
         return proj
 
     def _open_project(self):
-        """打开**工程文件**：打开工程选文件，新建工程才选文件夹。"""
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开 DS-Labeler 工程（选择 project.json 或 *.refurbish.json）",
+            self, "打开 DS-Labeler 工程或 transcriptions.csv",
             self._project_dir_hint(),
-            f"DS-Labeler 工程 ({PROJECT_FILE} *{REFURBISH_SUFFIX});;"
-            f"标准工程 ({PROJECT_FILE});;翻新工程 (*{REFURBISH_SUFFIX});;"
-            f"JSON 文件 (*.json);;所有文件 (*)")
+            f"DS-Labeler 工程 ({PROJECT_FILE} *{REFURBISH_SUFFIX} transcriptions.csv);;"
+            f"翻新数据集 (transcriptions.csv);;标准工程 ({PROJECT_FILE});;"
+            f"翻新工程 (*{REFURBISH_SUFFIX});;所有文件 (*)")
         if not path:
             return
         self._open_project_at(path)
@@ -582,7 +606,7 @@ class MainWindow(QMainWindow):
     def _project_dir_hint(self) -> str:
         """文件对话框的起始目录：当前工程根目录 / 最近工程所在目录。"""
         if self.project is not None:
-            return str(self.project.root)
+            return str(self.project.dataset_dir)
         for p in self._load_recent():
             q = pathlib.Path(p)
             if q.is_dir():
@@ -591,52 +615,49 @@ class MainWindow(QMainWindow):
                 return str(q.parent)
         return ""
 
-    def _open_project_at(self, path: str):
-        """打开工程。path 可以是**工程文件夹**、`project.json`，或 `<名>.refurbish.json`。
+    def _recover(self, error: DamagedFile) -> bool:
+        if not error.can_restore():
+            return False
+        answer = QMessageBox.question(
+            self, "恢复备份", f"{error}\n\n从上一次有效备份恢复吗？\n{error.backup}\n"
+            "原文件将另存为 .damaged，取消将保留原文件。",
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer != QMessageBox.Yes:
+            return False
+        error.restore()
+        return True
 
-        （文件夹选择器在 Windows 上把用户选中的文件也当成路径返回过，
-          所以这两种形态都接受，避免"选了工程文件却打不开、还停在上一份工程"。）
-        """
+    def _open_project_at(self, path: str):
+        """打开工程文件、源 CSV 或数据目录，所有入口共用同一套检测规则。"""
         p = pathlib.Path(path)
         try:
-            if not p.exists():
-                QMessageBox.warning(self, "无法打开", f"路径不存在：{p}")
-                self._rebuild_recent_menu()
+            if not p.exists() and not p.with_name(p.name + ".bak").is_file():
+                raise FileNotFoundError(f"路径不存在：{p}")
+            while True:
+                try:
+                    if (p.is_dir() and not (p / PROJECT_FILE).exists()
+                            and not (p / (PROJECT_FILE + ".bak")).exists()):
+                        proj = self._adopt_folder(p)
+                    elif p.is_file() and p.name.lower() == "transcriptions.csv":
+                        proj = self._adopt_folder(p)
+                    elif p.is_dir() or p.name.lower() == PROJECT_FILE or p.name.lower().endswith(REFURBISH_SUFFIX):
+                        proj = Project.load(p)
+                    else:
+                        raise ValueError(f"请打开 {PROJECT_FILE}、*{REFURBISH_SUFFIX} 或 transcriptions.csv")
+                    break
+                except DamagedFile as error:
+                    if not self._recover(error):
+                        raise
+            if proj is None or not self._ensure_main_lang(proj):
                 return
-            if p.is_file() and p.name.endswith(REFURBISH_SUFFIX):
-                proj = Project.load(p)                       # 翻新工程文件
-            else:
-                # 选中的是文件 → 工程根就是它所在目录（只认 project.json；
-                # 选 wav/txt 等非工程文件会明确报错）
-                root = p.parent if p.is_file() else p
-                if (root / PROJECT_FILE).exists():
-                    proj = Project.load(root)
-                elif p.is_file():
-                    QMessageBox.warning(
-                        self, "无法打开",
-                        f"{p.name} 不是工程文件"
-                        f"（请选择 {PROJECT_FILE} 或 *{REFURBISH_SUFFIX}）。")
-                    self._rebuild_recent_menu()
-                    return
-                else:
-                    proj = self._adopt_folder(root)
-                    if proj is None:
-                        self._rebuild_recent_menu()
-                        return
+            proj.list_sentences()   # 先确认新工程可读，再释放当前编辑器
+            self._activate_project(proj)
         except Exception as e:
             QMessageBox.critical(self, "打开失败", str(e))
             self._rebuild_recent_menu()
-            return
-        if not self._ensure_main_lang(proj):     # 主语言必填（老工程可能没写）
-            self._rebuild_recent_menu()
-            return
-        self._activate_project(proj)
 
     def _adopt_folder(self, root: pathlib.Path) -> Project | None:
-        """把一个还不是工程的文件夹「认领」为工程：按目录结构判类型 + 手动选主语言。
-
-        已建过翻新工程（软件根 `refurbish/` 里有指向它的工程）→ 直接复用，不重复建。
-        """
+        """优先复用源 CSV 旁已有的翻新工程。"""
         existing = find_refurbish_project(root)
         if existing is not None:
             return existing
@@ -655,7 +676,7 @@ class MainWindow(QMainWindow):
 
         新建工程（含翻新工程）都必须先设定主语言才能打开：不做任何猜测，
         `Project.load` 也不再静默回退 zh（缺字段读成空串，到这里必须补上）。补选成功后
-        写回工程（标准 → 侧车；翻新 → 软件根工程文件），下次不再问。
+        写回工程，下次不再问。
         """
         if proj.main_lang in LANGS:
             return True
@@ -668,37 +689,25 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "需要主语言", "未设定主语言，已取消打开该工程。")
             return False
         proj.main_lang = lang
-        try:
-            proj.save()
-        except Exception:
-            pass
+        proj.save()
         self._log_static(proj, f"设定主语言：{lang}")
         return True
 
     def _activate_project(self, proj: Project):
-        self._save_current()          # 切工程前先存
-        if self.project is not None:  # 记下旧工程的布局（面板长宽 / 钢琴窗纵高）
-            self._capture_layout()
-            try:
-                self.project.save()
-            except Exception:
-                pass
+        if self.project is not None:
+            if not self._save_current(full=True, leaving=True):
+                return
+            # 从另一个入口重开同一个工程时，加载刚刚写入的进度。
+            if proj.project_file == self.project.project_file:
+                proj = Project.load(proj.project_file)
         self.project = proj
+        self._reset_save_state()
         self._game_pending.clear()
         self._initial_game = False
-        self._phone_lists = {}           # 音素搜索缓存只对当前工程有效
-        # ✓ 标记只属于「人工编辑过」的句子（编辑必有自动保存的工作文件）。
-        # 旧版曾把「预处理完成」也写进 edited，打开时把没有工作文件的条目剔掉。
-        _gone = {n for n in proj.edited if not proj.sentence_work_file(n).exists()}
-        if _gone:
-            proj.edited -= _gone
-            self._log(f"剔除 {len(_gone)} 句误标的「已编辑」标记（实为预处理完成，非人工编辑）")
-            try:
-                proj.save()
-            except Exception:
-                pass
+        self._phone_lists.clear()
+        self._search_version = None
         # 界面设置与布局是**软件级**的：把工程接到同一份对象上，
-        # 于是各处的 project.settings / project.save() 都自然写向 app_settings.json
+        # 软件设置只由主窗口写入 app_settings.json。
         proj.settings = self.app_settings
         proj.layout = self.app_layout
         self.audio.stop()
@@ -717,15 +726,15 @@ class MainWindow(QMainWindow):
         self._update_tier_bar()
         self.spec = None
         self._current = ""
-        # 最近工程记**工程文件**：标准 = <根>/project.json；翻新 = refurbish/<名>.refurbish.json
-        # （翻新的数据目录是上游领地，不能把"已建工程"的状态写进那里）
+        self._sentences = []
+        self.list.clear()
         self._push_recent(proj.project_file)
         self._sync_settings_from_project()
         self._apply_panes()            # 按 panel_order 挂载面板 + 波形面板显隐
         self._apply_wave_metrics()     # 钢琴窗波形上下宽度 / 段落外扩时长 / PIT 线粗细
         self._apply_colors()           # 音符 / PIT / 两处波形的颜色
         self._apply_curve_options()    # 口型纵轴自适应
-        self._apply_kind()             # 层信息条行数 + 导出/回写项启用态（按工程类型）
+        self._apply_kind()
         self._restore_layout()         # 恢复上次关闭时的面板长宽 / 钢琴窗纵高
         # 音符标签器（惯例：前面的辅音 + 当前的元音）
         self._classifier = proj.make_classifier()
@@ -734,17 +743,15 @@ class MainWindow(QMainWindow):
         self._reload_sentence_list()
 
     def _apply_kind(self):
-        """CSV 工程可另存 TextGrid，标准工程还可覆盖源文件。"""
+        """两种工程共用导出菜单，标准工程多一行 texts。"""
         p = self.project
-        ref = p is not None and p.is_refurbish
         std = p is not None and not p.is_refurbish
         tiers = ("words", "ph_num", "phones")
         self.tier_bar.set_tier_names(("texts", *tiers) if std else tiers)
-        self.a_export.setEnabled(std)        # 标准 → 导出数据集
-        self.a_export_csv.setEnabled(ref)    # 翻新 → 导出 CSV
-        self.a_tg.setText("导出当前句 TextGrid…" if ref else "回写 TextGrid…")
-        for action in (self.a_tg, self.a_export_tg, self.a_ds):
+        for action in (self.a_export_csv, self.a_pitch_csv, self.a_export_tg, self.a_ds):
             action.setEnabled(p is not None)
+        self.a_tg.setEnabled(False)
+        self.a_current_ds.setEnabled(False)
 
     def _sync_settings_from_project(self):
         """按**软件级**设置刷新工具栏/视图（无工程也调用，启动即生效）。"""
@@ -763,6 +770,17 @@ class MainWindow(QMainWindow):
             if act.data() == cmap:
                 act.setChecked(True)
 
+    def _save_preferences(self):
+        if not self._preferences_available:
+            self.statusBar().showMessage("原界面设置文件不可读，本次界面设置仅在当前会话生效")
+            return False
+        try:
+            save_app_settings(self.app_settings, self.app_layout)
+            return True
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "无法保存界面设置", f"{APP_SETTINGS_FILE}\n{error}")
+            return False
+
     def _open_settings(self):
         """统一设置面板（左栏导航：语言 / 频谱 / 波形 / 面板 / 配色）。
 
@@ -774,9 +792,11 @@ class MainWindow(QMainWindow):
         if not dlg.exec():
             return
         dlg.apply_to_settings()
-        save_app_settings(self.app_settings, self.app_layout)
         if self.project is not None:
+            saved = self._save_current(full=True)
             self._refresh_language_state()
+        else:
+            saved = self._save_preferences()
         self._apply_panes()                         # 面板上下顺序 / 波形面板显隐立即生效
         st = self.app_settings
         self._sync_panel_actions()
@@ -788,6 +808,8 @@ class MainWindow(QMainWindow):
             self.spec = self._compute_spec(self._samples, self._sr)
             for v in (self.view, self.spec_view):
                 v.set_spec(self.spec)
+        if not saved:
+            return
         lang = self.project.main_lang if self.project is not None else "-"
         self._log(f"设置已保存（软件级）：主语言 {lang} ｜ 面板顺序"
                   f"{'>'.join(st.panel_order)} ｜ 频谱窗={st.spec_window} 轴={st.spec_scale} "
@@ -841,9 +863,7 @@ class MainWindow(QMainWindow):
             v.update()
         self.tier_bar.update()
         sys_txt = "／".join(f"{lg}:{self.project.system_of(lg)}" for lg in LANGS)
-        self._log(f"语言设置已保存：主语言 {self.project.main_lang}（系统 {sys_txt}）")
-        self.statusBar().showMessage(
-            f"语言设置已保存：主语言 {self.project.main_lang}", 5000)
+        self._log(f"更新语言设置，主语言 {self.project.main_lang}（系统 {sys_txt}）")
 
     def _reload_sentence_list(self):
         if self.project is None:         # 未打开工程：搜索框输入不重建列表
@@ -855,9 +875,12 @@ class MainWindow(QMainWindow):
         # 带的是旧行号/旧选中项 → 会拿上一份工程的句名去新工程里找 wav 而报"加载失败"）
         self._switching = True
         try:
-            self.list.clear()
             try:
                 self._sentences = self.project.list_sentences()
+                version = self.project.source_version
+                if self._search_version is not None and self._search_version != version:
+                    self._phone_lists.clear()
+                self._search_version = version
             except (OSError, ValueError) as e:
                 self._sentences = []
                 QMessageBox.critical(self, "无法读取句子列表", str(e))
@@ -866,30 +889,34 @@ class MainWindow(QMainWindow):
             # 音素搜索：空格分隔的多项满足**任一**即显示（OR）；[z ai] 要求按序
             # 连续出现。按裸音素名精确匹配（"a" 不误伤 "aa"/"ia"，"zh/a" → "a"）
             if items:
-                names = [n for n in names
-                         if self._search_match(self._sentence_phones(n), items)]
+                try:
+                    names = [n for n in names
+                             if self._search_match(self._sentence_phones(n), items)]
+                except (OSError, ValueError) as e:
+                    QMessageBox.critical(self, "搜索失败", str(e))
+                    return
+            self.list.clear()
             names = self._sort_names(names)
+            missing = [n for n in self._sentences if not self._is_ready(n)]
+            missing_set = set(missing)
             for name in names:
-                sc = Project.diagnosis_score(self._diagnosis.get(name))
                 item = QTreeWidgetItem()
                 item.setData(0, Qt.UserRole, name)
                 item.setText(0, self._item_text(name))
+                for c in (_ADOPT_COL, _PITCH_COL):
+                    excluded = getattr(self.project, _LIST_COLS[c][0])
+                    item.setCheckState(c, Qt.Unchecked if name in excluded else Qt.Checked)
                 # 只给**当前显示的列**填值：五个细分指标默认不加载。
                 for c, (key, _t) in enumerate(_LIST_COLS):
-                    if key == "name" or self.list.isColumnHidden(c):
+                    if c <= _PITCH_COL or self.list.isColumnHidden(c):
                         continue
                     v = self._diag_metric(name, key)
                     if v is not None:
                         item.setText(c, self._format_metric(key, v))
                 item.setToolTip(0, self._diagnosis_tooltip(name))
-                color = None
-                if sc is not None and sc < 0.85:
-                    color = QColor("#ff9d6b")    # 低分句标暖色，便于先审
-                elif self._is_ready(name):
-                    color = QColor(Qt.gray)
-                if color is not None:
+                if name not in missing_set:
                     for c in range(len(_LIST_COLS)):
-                        item.setForeground(c, color)
+                        item.setForeground(c, QColor(Qt.gray))
                 self.list.addTopLevelItem(item)
         finally:
             self._switching = False
@@ -897,28 +924,28 @@ class MainWindow(QMainWindow):
         self._update_progress()          # 列表重建后刷新底部「已标记」进度
         self._apply_search()             # 搜索词推给各面板（命中的音素时段常亮）
         self._bind_worker()
-        missing = [n for n in self._sentences if not self._is_ready(n)]
         self.statusBar().showMessage(
             f"工程：{self.project.name}｜主语言 {self.project.main_lang}｜"
             f"{len(self._sentences)} 句｜待预处理 {len(missing)}")
         self._log(f"打开工程 {self.project.name}（{len(self._sentences)} 句，待预处理 {len(missing)}）· build {BUILD}")
         if names:
             # 记忆上次停留的句（工程侧车）；无记忆或已不在列表中 → 回落第一句
-            # 行号必须按**列表显示顺序**取（按分数排序时显示序 ≠ 名称序）
+            # 行号必须按列表显示顺序取。
             want = self.project.last_sentence
             row = names.index(want) if want in names else 0
             self.list.setCurrentItem(self.list.topLevelItem(row))   # 触发 _load_sentence，当前句插队优先
             # 重建期间 Qt 可能已把当前行设成 row（事件被屏蔽）→ setCurrentRow 不再发信号，
             # 这时必须显式加载，否则打开工程后停在空白界面（"什么都没载入"）
-            if self._current != names[row]:
-                self._load_sentence(names[row])
+            if self._current != names[row] and self.list.currentItem() is self.list.topLevelItem(row):
+                self._on_select_sentence()
         if items:
             self.statusBar().showMessage(
                 (f"音素搜索「{text}」：{len(names)}/{len(self._sentences)} 句" if names
                  else f"音素搜索「{text}」无匹配句子（本工程共 {len(self._sentences)} 句）"),
                 5000)
         if missing and self.worker is not None:
-            self.worker.enqueue(missing)
+            self.worker.enqueue([n for n in missing if n != self._current or not self._initial_game],
+                                skip_cached=False)
 
     def _on_search_text_changed(self, text: str) -> None:
         """搜索框内容变化：只有**清空**（如点右侧叉）才立即撤销筛选。"""
@@ -937,7 +964,7 @@ class MainWindow(QMainWindow):
         i, n = 0, len(text)
         while i < n:
             ch = text[i]
-            if ch.isspace():
+            if ch.isspace() or ch == "]":
                 i += 1
                 continue
             if ch == "[":                    # 组合：中括号内按空格分词，需连续相邻
@@ -978,21 +1005,14 @@ class MainWindow(QMainWindow):
         音素名统一去掉语言前缀（`zh/a` → `a`），且**保持语序**（组合搜索要看相邻关系）。
         结果按工程生命周期缓存——搜索只在点按钮/Enter 时触发，不逐键解析。
         """
+        if self.editor is not None and self.editor.name == name:
+            return [_bare_phone(m) for _, _, m in self.editor.phones if m.strip()]
         if name in self._phone_lists:
             return self._phone_lists[name]
-        sd = None
-        try:
-            path = self.project.sentence_work_file(name)
-            if path.exists():
-                sd = SentenceData.load(path, name)
-        except Exception:
-            sd = None
+        sd = self._read_work(name)
         if sd is None:
-            try:
-                sd = (self.project.source_sentence(name) if self.project.is_refurbish
-                      else parse_textgrid(self.project.tg_dir / f"{name}.TextGrid", name))
-            except Exception:
-                sd = None
+            sd = (self.project.source_sentence(name) if self.project.is_refurbish
+                  else parse_textgrid(self.project.tg_dir / f"{name}.TextGrid", name))
         # 工作文件 / 翻新 csv 的 phones 是 list[(s,e,mark)]，TextGrid 解析的是
         # 带 .marks 的层对象 —— 两种都要能取到音素名（否则搜索直接报错）。
         if sd is None:
@@ -1012,11 +1032,27 @@ class MainWindow(QMainWindow):
         for v in (self.view, self.spec_view, self.wave, self.curve):
             v.set_search_pattern(items)
 
-    # ---- 句子列表：详细信息视图（排序 / 添加列）----
+    # ---- 句子列表：导出选择 / 排序 / 添加列 ----
+    def _on_sentence_flag_changed(self, item: QTreeWidgetItem, col: int):
+        if self._switching or self.project is None or col not in (_ADOPT_COL, _PITCH_COL):
+            return
+        name = item.data(0, Qt.UserRole)
+        excluded = getattr(self.project, _LIST_COLS[col][0])
+        checked = item.checkState(col) == Qt.Checked
+        if checked == (name not in excluded):   # 改颜色和联动勾选也会触发 itemChanged
+            return
+        if checked:
+            excluded.remove(name)
+        else:
+            excluded.add(name)
+            if col == _ADOPT_COL:
+                self.project.pitch_excluded.add(name)
+                item.setCheckState(_PITCH_COL, Qt.Unchecked)
+        self._progress_dirty = True
+        self._save_current(automatic=True)
+
     def _diag_metric(self, name: str, key: str):
         """某句在某一列上的数值（缺失 → None）。"""
-        if key == "score":
-            return Project.diagnosis_score(self._diagnosis.get(name))
         m = self._diagnosis.get(name) or {}
         v = m.get(key)
         try:
@@ -1026,8 +1062,6 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_metric(key: str, v: float) -> str:
-        if key == "score":
-            return f"{v:.2f}"
         if key == "num_skipped_tokens":
             return f"{int(v)}"
         return f"{v:.4f}"
@@ -1037,6 +1071,9 @@ class MainWindow(QMainWindow):
         key = self._sort_key
         if key == "name":
             return sorted(names, reverse=self._sort_desc)
+        if key in ("excluded", "pitch_excluded"):
+            excluded = getattr(self.project, key)
+            return sorted(names, key=lambda n: (n not in excluded, n), reverse=self._sort_desc)
         have = [n for n in names if self._diag_metric(n, key) is not None]
         miss = [n for n in names if self._diag_metric(n, key) is None]
         have.sort(key=lambda n: (self._diag_metric(n, key), n),
@@ -1088,16 +1125,14 @@ class MainWindow(QMainWindow):
         m = self._diagnosis.get(name)
         if not m:
             return "（无标注质量诊断：TextGrid/statistics/diagnosis.json 缺失该句）"
-        sc = Project.diagnosis_score(m)
-        return (f"标注质量 {sc:.4f}\n"
-                f"confidence    {m.get('confidence', '-')}\n"
+        return (f"confidence    {m.get('confidence', '-')}\n"
                 f"determinacy   {m.get('determinacy', '-')}\n"
                 f"monotonicity  {m.get('monotonicity', '-')}\n"
                 f"agreement     {m.get('agreement', '-')}\n"
                 f"skipped tokens {m.get('num_skipped_tokens', '-')}")
 
     def _item_text(self, name: str) -> str:
-        """名称列文本：**已人工编辑过的句前置 ✓ 标记**（质量分在独立列）。"""
+        """名称列文本：已人工编辑过的句前置 ✓ 标记。"""
         edited = self.project is not None and name in self.project.edited
         return f"✓ {name}" if edited else name
 
@@ -1136,14 +1171,11 @@ class MainWindow(QMainWindow):
             self.mouth_worker.sig_curve.connect(self._on_curve_ready)
             self.mouth_worker.sig_failed.connect(self._on_mouth_failed)
             self.mouth_worker.sig_idle.connect(self._on_mouth_idle)
-        else:
+        elif self.mouth_worker.project is not self.project:
             self.mouth_worker.set_project(self.project)
 
     def _is_ready(self, name: str) -> bool:
-        f0 = (self.project.f0_dir / f"{name}.npz").exists()
-        if self.project.is_refurbish:
-            return f0                      # 翻新：音符来自 csv，只有 F0 需缓存
-        return self.project.sentence_work_file(name).exists() and f0
+        return inference_ready(self.project, name)
 
     # ================= 句子加载 =================
     def _update_navigation(self):
@@ -1168,12 +1200,10 @@ class MainWindow(QMainWindow):
         name = items[0].data(0, Qt.UserRole)
         if name == self._current:
             return
-        self._save_current()
-        if self.project is not None:
-            try:
-                self.project.save()          # 持久化 last_sentence / edited（切句即存）
-            except Exception:
-                pass
+        if not self._save_current(leaving=True):
+            self.list.setCurrentItem(self._list_item_named(self._current))
+            self._update_navigation()
+            return
         self._load_sentence(name)
 
     def _load_sentence(self, name: str):
@@ -1189,8 +1219,6 @@ class MainWindow(QMainWindow):
             self.view.set_audio(samples, sr)      # 钢琴卷帘的「音符波形」层用同一份采样
             self._set_play_pos(0.0)
             self._current = name
-            if self.project is not None:
-                self.project.last_sentence = name
 
             # 频谱（整段一次算完并缓存；频率轴/参数取自工程设置 → 可自定义）
             self._samples, self._sr = samples, int(sr)
@@ -1206,7 +1234,8 @@ class MainWindow(QMainWindow):
 
             self.editor = EditModel(data)
             needs_inference = not self._is_ready(name) and self.worker is not None
-            self._initial_game = needs_inference and not self.project.is_refurbish and not data.notes
+            self._initial_game = (needs_inference and not self.project.is_refurbish
+                                  and not data.notes and not data.game_required)
             for v in (self.view, self.spec_view, self.wave, self.curve):
                 v.set_model(self.editor)
             self.tier_bar.set_model(self.editor)
@@ -1216,10 +1245,17 @@ class MainWindow(QMainWindow):
             self.audio.stop()
             self._timer.start()
 
+            if self.project.last_sentence != name:
+                self.project.last_sentence = name
+                self._progress_dirty = True
+            if self._progress_dirty:
+                self._save_current(automatic=True)
             if needs_inference:
                 self.worker.enqueue([name], front=True, skip_cached=False)
         except Exception as e:
             self._log(f"加载失败 {name}: {e}")
+            if self._current != name:
+                self.list.setCurrentItem(self._list_item_named(self._current))
             QMessageBox.warning(self, "加载失败", f"{name}: {e}")
 
     def _compute_spec(self, samples, sr) -> SpecData | None:
@@ -1255,7 +1291,7 @@ class MainWindow(QMainWindow):
         if self.project is None:
             return
         path = self._curve_path(name)
-        if path.exists():
+        if cache_matches(path, self.project.wav_file(name), kind="curve"):
             try:
                 c, fps = load_curve(path)
                 self._set_curve(c, fps)
@@ -1278,18 +1314,26 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"正在计算口型（{n} 句）…")
         return n
 
-    def _on_mouth_progress(self, name: str, done: int, total: int):
+    def _on_mouth_progress(self, name: str, done: int, total: int, project=None):
+        if project is not None and project is not self.project:
+            return
         self.statusBar().showMessage(f"计算口型 {name}（{done}/{total}）")
 
-    def _on_curve_ready(self, name: str, curve, fps: float):
+    def _on_curve_ready(self, name: str, curve, fps: float, context=None):
+        if context is not None and (context.project is not self.project or not context.current()):
+            return
         if name == self._current:
             self._set_curve(curve, fps)
 
-    def _on_mouth_failed(self, name: str, err: str):
+    def _on_mouth_failed(self, name: str, err: str, context=None):
+        if context is not None and context.project is not self.project:
+            return
         self._log(f"口型计算失败 {name}: {err}")
         self.statusBar().showMessage(f"口型计算失败：{err}", 6000)
 
-    def _on_mouth_idle(self):
+    def _on_mouth_idle(self, project=None):
+        if project is not None and project is not self.project:
+            return
         self.statusBar().showMessage("口型计算完成", 5000)
         self._log("口型计算完成")
 
@@ -1313,20 +1357,22 @@ class MainWindow(QMainWindow):
 
     def _read_work(self, name: str) -> SentenceData | None:
         path = self.project.sentence_work_file(name)
-        if not path.exists():
-            return None
         try:
             return SentenceData.load(path, name)
-        except Exception as e:
-            self._log(f"工作文件损坏 {name}: {e}（将重新生成）")
+        except FileNotFoundError:
             return None
+        except DamagedFile as error:
+            if not self._recover(error):
+                raise
+            self._phone_lists.pop(name, None)
+            return SentenceData.load(path, name)
 
-    def _sentence_data(self, name: str, source: SentenceData | None = None) -> SentenceData:
+    def _sentence_data(self, name: str) -> SentenceData:
         """打开与批量导出共用一套数据，旧工作文件只补齐缺失的层。"""
         data = self._read_work(name)
         if self.project.is_refurbish:
             if data is None or not data.ph_num or not data.words:
-                source = source or self.project.source_sentence(name)
+                source = self.project.source_sentence(name)
                 if data is None:
                     data = source
                 elif source is not None:
@@ -1351,7 +1397,7 @@ class MainWindow(QMainWindow):
 
     def _load_f0(self, name: str):
         path = self.project.f0_dir / f"{name}.npz"
-        if not path.exists():
+        if not cache_matches(path, self.project.wav_file(name)):
             self.view.set_f0(None)
             return
         try:
@@ -1382,7 +1428,8 @@ class MainWindow(QMainWindow):
     def _update_tier_bar(self):
         if self.view._drag is None:  # 拖动音符时等松手再锁定，避免丢失释放事件
             self._update_game_lock()
-        self.a_current_ds.setEnabled(bool(self.project and self.editor and self.editor.phones))
+        for action in (self.a_tg, self.a_current_ds):
+            action.setEnabled(bool(self.project and self.editor and self.editor.phones))
         if self.editor is None:
             for r in self.tier_bar.rows:
                 r.items = []
@@ -1437,44 +1484,129 @@ class MainWindow(QMainWindow):
             sync_word_marks(self.editor)  # CSV 的 word_seq 是歌词，始终保留原文
         self._update_tier_bar()
         self._refresh_views()
-        self._mark_list_item()
-        self._autosave_timer.start()
+        if self.project is None:
+            return
+        now = monotonic()
+        if self._save_deadline is None:
+            self._save_deadline = now + 2
+        self._autosave_timer.start(max(0, min(400, int((self._save_deadline - now) * 1000))))
 
-    def _save_current(self, automatic=False):
+    def _dragging(self):
+        return any(v._drag is not None for v in
+                   (self.tier_bar, self.view, self.spec_view, self.wave, self.curve))
+
+    def _drag_finished(self):
+        if self._initial_after_drag is not None:
+            result = self._initial_after_drag
+            self._initial_after_drag = None
+            self._on_sentence_ready(*result)
+        if self._save_after_drag:
+            self._save_after_drag = False
+            self._save_project()
+        elif self._save_deadline is not None and monotonic() >= self._save_deadline:
+            self._save_current(automatic=True)
+
+    def _reset_save_state(self):
+        self._autosave_timer.stop()
+        self._save_deadline = None
+        self._progress_dirty = self._project_dirty = False
+        self._save_warning.clear()
+
+    def _save_current(self, automatic=False, *, full=False, leaving=False) -> bool:
+        """先保存已提交的编辑，再保存进度。仅在离开时允许明确放弃。"""
+        if self.project is None:
+            return True
+        if self._dragging():
+            if automatic:
+                self._autosave_timer.start(400)
+            else:
+                self.statusBar().showMessage("请先完成拖动", 3000)
+            return False
         if not automatic:
             self.tier_bar.finish_inline()
-        if self.editor is None or self.project is None or not self.editor.dirty:
-            return
-        # 播放时避免磁盘 IO，拖动时模型中只有预览值，松手后再存。
-        if automatic and (self.audio.playing or any(v._drag is not None for v in
-                (self.tier_bar, self.view, self.spec_view, self.wave, self.curve))):
-            self._autosave_timer.start()
-            return
-        try:
-            self.editor.data.save(self.project.sentence_work_file(self.editor.name))
-            self.editor.dirty = False
-        except Exception as e:
-            self._log(f"自动保存失败 {self.editor.name}: {e}")
+        if not (full or self._project_dirty or self._progress_dirty or (self.editor and self.editor.dirty)):
+            return True
+        self._autosave_timer.stop()
+        if full:
+            self._capture_layout()
+            self._project_dirty = True
+        while True:
+            path = self.project.sidecar_file
+            try:
+                if self.editor is not None and self.editor.dirty:
+                    name = self.editor.name
+                    path = self.project.sentence_work_file(name)
+                    self.project.save_sentence(self.editor.data)
+                    self.editor.dirty = False
+                    self._phone_lists.pop(name, None)
+                    self._progress_dirty = True
+                    self._update_progress(mark_edited={name})
+                    self._queue_initial_game(self.editor.data)
+                if not self.project.dataset_dir.is_dir():
+                    raise FileNotFoundError(f"数据集目录不可用，未重新创建 {self.project.dataset_dir}")
+                if self._project_dirty:
+                    path = self.project.project_file
+                    self.project.save()
+                    if self._preferences_available:
+                        path = APP_SETTINGS_FILE
+                        save_app_settings(self.app_settings, self.app_layout)
+                elif self._progress_dirty:
+                    path = self.project.sidecar_file
+                    self.project.save_progress()
+            except Exception as error:
+                if not automatic and isinstance(error, DamagedFile):
+                    try:
+                        if self._recover(error):
+                            continue
+                    except Exception as recovery_error:
+                        error = recovery_error
+                path = getattr(error, "filename", None) or path
+                message = f"保存失败，文件为 {path}\n{error}"
+                self._log(message)
+                self._save_warning.setText("保存失败，正在重试")
+                self._save_warning.setToolTip(message)
+                self.statusBar().showMessage(message.replace("\n", "  "))
+                if not automatic:
+                    buttons = QMessageBox.Retry | QMessageBox.Cancel
+                    if leaving:
+                        buttons |= QMessageBox.Discard
+                        message += "\n\n取消将保留当前编辑并自动重试。放弃将继续离开，未保存的更改可能丢失。"
+                    choice = QMessageBox.warning(self, "保存失败", message, buttons, QMessageBox.Cancel)
+                    if choice == QMessageBox.Retry:
+                        continue
+                    if leaving and choice == QMessageBox.Discard:
+                        self._reset_save_state()
+                        return True
+                self._save_deadline = None
+                self._autosave_timer.start(2000)
+                return False
+            if self._save_warning.text():
+                self.statusBar().showMessage("重试成功，修改已保存", 4000)
+            self._reset_save_state()
+            return True
 
-    def _mark_list_item(self):
-        """编辑后把该句标为「已编辑」（✓ + 灰）；持久化等信息在切句/关闭时落盘。"""
-        if self.project is not None and self._current:
-            self.project.edited.add(self._current)
-        item = self._list_item_named(self._current)
-        if item is not None:
-            item.setText(0, self._item_text(self._current))
-            for c in range(len(_LIST_COLS)):
-                item.setForeground(c, QColor(Qt.gray))
-        self._update_progress()
+    def _queue_initial_game(self, data):
+        if (self.worker is not None and not self.project.is_refurbish
+                and not data.notes and not data.game_required and data.phones):
+            self.worker.enqueue([data.name], front=True, skip_cached=False)
+            if data.name == self._current:
+                self._initial_game = True
+                self._update_game_lock()
 
-    def _update_progress(self):
-        """左侧列表底部进度条：已手工标记（✓ = 在 project.edited 里）的句数占比。"""
+    def _update_progress(self, *, mark_edited=()):
+        """记录编辑，在一次列表遍历中刷新 ✓ 和进度，保留当前选择与撤销栈。"""
         total = self.list.topLevelItemCount()
         done = 0
         if self.project is not None:
+            self.project.edited.update(mark_edited)
             for i in range(total):
                 it = self.list.topLevelItem(i)
-                if it is not None and it.data(0, Qt.UserRole) in self.project.edited:
+                name = it.data(0, Qt.UserRole)
+                if name in mark_edited:
+                    it.setText(0, self._item_text(name))
+                    for c in range(len(_LIST_COLS)):
+                        it.setForeground(c, QColor(Qt.gray))
+                if name in self.project.edited:
                     done += 1
         pct = (done * 100.0 / total) if total else 0.0
         self.progress_bar.setRange(0, max(1, total))    # 0 句时不进「忙碌」态
@@ -1511,10 +1643,7 @@ class MainWindow(QMainWindow):
         # 配色是**软件级**设置：无工程也记住（换工程不丢）
         if self.app_settings.spectrum_preset != name:
             self.app_settings.spectrum_preset = name
-            try:
-                save_app_settings(self.app_settings, self.app_layout)
-            except Exception:
-                pass
+            self._save_preferences()
 
     def _fit_view(self):
         self.state.fit()
@@ -1569,10 +1698,7 @@ class MainWindow(QMainWindow):
         self.view.set_wave(checked)
         if self.app_settings.wave_show != bool(checked):
             self.app_settings.wave_show = bool(checked)
-            try:
-                save_app_settings(self.app_settings, self.app_layout)
-            except Exception:
-                pass
+            self._save_preferences()
         self.statusBar().showMessage(f"音符波形已{'开启' if checked else '关闭'}", 4000)
 
     def _on_wave_panel_toggle(self, checked: bool):
@@ -1587,10 +1713,7 @@ class MainWindow(QMainWindow):
         """
         was = bool(getattr(self.app_settings, _PANEL_ATTR[key], True))
         setattr(self.app_settings, _PANEL_ATTR[key], bool(checked))   # 无工程也记住
-        try:
-            save_app_settings(self.app_settings, self.app_layout)
-        except Exception:
-            pass
+        self._save_preferences()
         self._apply_panes()
         # 刚打开口型面板且当前句还没缓存 → 立即补算当前句
         if key == "curve" and checked and not was and self._current:
@@ -1609,10 +1732,7 @@ class MainWindow(QMainWindow):
     def _on_curve_autoscale(self, checked: bool):
         """「显示 → 口型按峰值自适应高度」：与 设置→「面板」页里那一项是同一份设置。"""
         self.app_settings.curve_autoscale = bool(checked)
-        try:
-            save_app_settings(self.app_settings, self.app_layout)
-        except Exception:
-            pass
+        self._save_preferences()
         self.curve.set_autoscale(checked)
         self.statusBar().showMessage(
             "口型纵轴：按当前句峰值自适应高度" if checked
@@ -1699,10 +1819,11 @@ class MainWindow(QMainWindow):
             )),
             ("词与音素 · 连续输入", (
                 ("双击 words 或 phones", "原位编辑并选中原名"),
-                ("单击音素名", "在各面板顶部或钢琴窗音符下方的波形上单击，打开 phones 行输入框"),
+                ("单击音素名", "点面板顶部或音符下方的音素名，在 phones 行改名"),
                 ("Tab / Shift+Tab", "保存并转到同层下一项或上一项"),
-                ("Enter / Esc", "确认 / 取消当前输入"),
-                ("Ctrl+单击 / Alt+单击", "切分词或音素，在左侧 / 右侧新增"),
+                ("Enter / Esc", "确认 / 取消改名，已切开的区间保留"),
+                ("Ctrl+单击 / Alt+单击", "点词层虚线或音素，切开并编辑左侧 / 右侧"),
+                ("右键 SP 或 AP", "互换，或在点击处切为 SP | AP 或 AP | SP"),
                 ("Ctrl+R / Ctrl+D / Delete", "改名 / 复制 / 删除。词和音素也可右键删除"),
             )),
             ("边界与分组 · ph_num", (
@@ -1713,17 +1834,24 @@ class MainWindow(QMainWindow):
                 ("将分组拖到零", "删除该组，音素并入邻组"),
                 ("钢琴窗右下角「重跑 GAME」", "分组变化后，重跑成功即可解锁钢琴窗"),
             )),
-            ("视图与滚动", (
+            ("视图与常用操作", (
                 ("滚轮 / 中键拖动", "左右滚动时间轴 / 平移画布"),
                 ("Shift+滚轮", "在钢琴窗上下滚动"),
-                ("Ctrl+滚轮 / Alt+滚轮", "缩放时间轴 / 调整钢琴窗行高"),
+                ("Ctrl+滚轮", "缩放时间轴"),
+                ("Alt+滚轮", "调整波形大小、频谱亮度或钢琴窗行高"),
                 ("Z", "显示整句"),
-            )),
-            ("工程与编辑", (
                 ("Ctrl+N / Ctrl+O / Ctrl+S", "新建 / 打开 / 保存工程"),
-                ("Ctrl+Z", "撤销上一步"),
-                ("Ctrl+Y 或 Ctrl+Shift+Z", "重做"),
-                ("工程菜单", "导出当前句或批量导出 .ds 文件"),
+                ("打开 transcriptions.csv", "工程保存在同目录的 refurbish 文件夹"),
+                ("自动保存", "停止编辑 400 毫秒后保存，拖动时等松手"),
+                ("Ctrl+Z / Ctrl+Y", "撤销 / 重做，Ctrl+Shift+Z 也可重做"),
+            )),
+            ("批量替换与导出", (
+                ("工具 → 批量替换音素", "用空格分隔连续音素，两边数量须相同"),
+                ("替换范围", "可选当前句或整个工程，只有当前句能撤销"),
+                ("列表复选框", "取消采用会同时取消用于音高，可单独勾回"),
+                ("导出 CSV", "勾选「采用」的句子 → transcriptions-export.csv"),
+                ("导出音高训练 CSV", "勾选「用于音高」的句子 → transcriptions-pitch.csv"),
+                ("TextGrid / .ds", "导出当前句或批量导出全部句子"),
             )),
         )
         dialog = QDialog(self)
@@ -1753,17 +1881,27 @@ class MainWindow(QMainWindow):
         dialog.deleteLater()
 
     # ================= 后台推理回调 =================
-    def _on_infer_progress(self, name: str, done: int, total: int):
+    def _on_infer_progress(self, name: str, done: int, total: int, project=None):
+        if project is not None and project is not self.project:
+            return
         self.statusBar().showMessage(f"预处理 {name}（{done}/{total}）")
 
-    def _on_sentence_ready(self, name: str, data: SentenceData):
+    def _on_sentence_ready(self, name: str, data: SentenceData, context=None):
         # 注意：预处理完成**不**标记 ✓（那是「人工编辑过」的标记）；进度看状态栏即可
-        if name != self._current:
+        if name != self._current or (context is not None and context.project is not self.project):
+            return
+        if self._dragging():
+            self._initial_after_drag = (name, data, context)
+            return
+        if context is not None and not context.current():
+            self._on_infer_failed(name, "录音已更换，未应用预处理结果")
             return
         self._initial_game = False
         # 首次 GAME 只补音符，保留层信息栏、画布共用的编辑器及撤销栈。
         if (self.editor and not self.editor.notes and not self.editor.dirty and data.notes
-                and self.editor.phones == data.phones and self.editor.data.ph_num == data.ph_num):
+                and not self.editor.data.game_required
+                and self.editor.data.to_dict()["phones"] == data.to_dict()["phones"]
+                and self.editor.data.ph_num == data.ph_num):
             self.editor.notes = data.notes
             self.editor.data.game_required = data.game_required
             self._refresh_views()
@@ -1772,7 +1910,7 @@ class MainWindow(QMainWindow):
 
     def _rerun_game(self):
         if (self.editor is None or not self.editor.phones or self.worker is None
-                or self._initial_game or self._current in self._game_pending):
+                or self._initial_game or self._current in self._game_pending or self._dragging()):
             return
         self.tier_bar.finish_inline()
         self._game_pending.add(self._current)
@@ -1783,11 +1921,16 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._on_infer_failed(self._current, f"GAME: {e}")
 
-    def _on_game_ready(self, snapshot: SentenceData, notes):
+    def _on_game_ready(self, snapshot: SentenceData, notes, context=None):
+        if context is not None and context.project is not self.project:
+            return
         if snapshot.name not in self._game_pending:
             return
+        if context is not None and not context.current():
+            self._on_infer_failed(snapshot.name, "GAME: 录音已更换，未应用推理结果")
+            return
         self._game_pending.discard(snapshot.name)
-        if (self.editor is None or self._current != snapshot.name
+        if (self.editor is None or self._current != snapshot.name or self._dragging()
                 or self.editor.data.to_dict() != snapshot.to_dict()):
             self._update_game_lock()
             self.statusBar().showMessage(f"{snapshot.name} 已切换或修改，未应用 GAME 结果", 5000)
@@ -1802,7 +1945,9 @@ class MainWindow(QMainWindow):
             self._update_game_lock()
         self.statusBar().showMessage(f"GAME 完成：{snapshot.name}，{len(notes)} 个音符", 5000)
 
-    def _on_infer_failed(self, name: str, err: str):
+    def _on_infer_failed(self, name: str, err: str, context=None):
+        if context is not None and context.project is not self.project:
+            return
         self._log(f"推理失败 {name}: {err}")
         if err.startswith("GAME:"):
             self._game_pending.discard(name)
@@ -1815,7 +1960,9 @@ class MainWindow(QMainWindow):
     def _on_provider(self, provider: str):
         self.statusBar().showMessage(f"推理设备：{provider}")
 
-    def _on_infer_idle(self, failed: int):
+    def _on_infer_idle(self, failed: int, project=None):
+        if project is not None and project is not self.project:
+            return
         msg = "后台预处理完成"
         if failed:
             msg = f"后台预处理结束，{failed} 句推理失败。详情见 {self.project.work_dir / 'run.log'}"
@@ -1828,7 +1975,8 @@ class MainWindow(QMainWindow):
         missing = [s for s in self._sentences if not self._is_ready(s)]
         n = self.worker.enqueue(missing)
         if (n and self._current in missing and self.editor
-                and not self.project.is_refurbish and not self.editor.notes):
+                and not self.project.is_refurbish and not self.editor.notes
+                and not self.editor.data.game_required):
             self._initial_game = True
             self._update_game_lock()
         self.statusBar().showMessage(f"已加入预处理队列：{n} 句")
@@ -1844,67 +1992,114 @@ class MainWindow(QMainWindow):
         if ret != QMessageBox.Yes:
             return
         try:
-            self._save_current()
+            if not self._save_current():
+                return
             (self.project.f0_dir / f"{name}.npz").unlink(missing_ok=True)
         except Exception as e:
             self._log(f"删除缓存失败 {name}: {e}")
             self.statusBar().showMessage(f"刷新 F0 失败：{e}", 5000)
             return
-        if not self.project.is_refurbish and self.editor and not self.editor.notes:
+        initial = (not self.project.is_refurbish and self.editor
+                   and not self.editor.notes and not self.editor.data.game_required)
+        if initial:
             self._initial_game = True
             self._update_game_lock()
         self.worker.enqueue([name], front=True, skip_cached=False)
-        if not self.project.is_refurbish and self.editor and self.editor.notes:
+        if not self.project.is_refurbish and self.editor and not initial:
             self._rerun_game()
 
     # ================= 批量替换音素 =================
     def _batch_replace(self):
-        if self.project is None:
+        if self.project is None or self._dragging():
             return
-        old, ok = QInputDialog.getText(self, "批量替换音素", "要被替换的音素（旧）：")
-        if not ok or not old:
+        self.tier_bar.finish_inline()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("批量替换音素")
+        form = QFormLayout(dialog)
+        form.addRow(QLabel("连续音素用空格分隔，替换前后的音素数量须相同。"))
+        find, target = QLineEdit(), QLineEdit()
+        form.addRow("查找", find)
+        form.addRow("替换为", target)
+        scope = QComboBox()
+        if self.editor:
+            scope.addItem("当前句", False)
+        scope.addItem("整个工程（仅当前句可撤销）", True)
+        form.addRow("范围", scope)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        submit = buttons.button(QDialogButtonBox.Ok)
+        submit.setText("替换")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+
+        def validate():
+            old, new = find.text().split(), target.text().split()
+            submit.setEnabled(bool(old) and len(old) == len(new) and old != new)
+
+        find.textChanged.connect(validate)
+        target.textChanged.connect(validate)
+        validate()
+        accepted = dialog.exec() and submit.isEnabled()
+        old, new = find.text().split(), target.text().split()
+        whole = scope.currentData()
+        dialog.deleteLater()
+        if not accepted:
             return
-        new, ok = QInputDialog.getText(self, "批量替换音素", f"替换为（新）：")
-        if not ok:
-            return
-        scope = QMessageBox.question(
-            self, "替换范围", "替换整个工程？\n（否 = 只替换当前句）")
-        whole = scope == QMessageBox.Yes
-        names = self._sentences if whole else [self._current]
         changed = 0
-        for name in names:
-            if not name:
-                continue
-            data = (self.editor.data if (not whole and self.editor and name == self._current)
-                    else self._read_work(name))
-            if data is None:               # 未编辑句 → 翻新工程回退到 csv 源数据
-                data = self.project.source_sentence(name)
-            if data is None:
-                continue
-            n = 0
-            for i, (s, e, m) in enumerate(data.phones):
-                if m == old:
-                    data.phones[i] = (s, e, new)
+        saved_names = set()
+        try:
+            items = self._export_items() if whole else [self.editor.data]
+            for data in items:
+                marks = [m for _, _, m in data.phones]
+                i = n = 0
+                while i <= len(marks) - len(old):
+                    if marks[i:i + len(old)] != old:
+                        i += 1
+                        continue
+                    marks[i:i + len(old)] = new
+                    i += len(old)
                     n += 1
-            if n:
+                if not n:
+                    continue
+                updated = replace(data, phones=[(s, e, m) for (s, e, _), m in zip(data.phones, marks)])
+                if not self.project.is_refurbish:
+                    sync_word_marks(EditModel(updated))
+                self.project.save_sentence(updated)
                 changed += n
-                data.save(self.project.sentence_work_file(name))
-        if not whole and self.editor is not None and self._current:
-            for v in (self.view, self.spec_view, self.wave, self.curve):
-                v.set_model(self.editor)
-        self._log(f"批量替换音素 {old} → {new}：共 {changed} 处")
-        QMessageBox.information(self, "完成", f"共替换 {changed} 处。")
+                self._phone_lists.pop(data.name, None)
+                saved_names.add(data.name)
+                if self.editor and data is self.editor.data:
+                    before = self.editor.snapshot()
+                    self.editor.data = updated
+                    self.editor.commit_snapshot("批量替换音素", before)
+                    self.editor.dirty = False
+                    self._update_tier_bar()
+                    self._refresh_views()
+                self._queue_initial_game(updated)
+        except Exception as e:
+            QMessageBox.critical(self, "替换已停止", f"已替换 {changed} 处。\n{e}")
+            return
+        finally:
+            if saved_names:
+                self._update_progress(mark_edited=saved_names)
+                self._progress_dirty = True
+                self._save_current(automatic=True)
+        if self._progress_dirty:
+            return
+        self._log(f"批量替换音素 {' '.join(old)} → {' '.join(new)}：共 {changed} 处")
+        self.statusBar().showMessage(f"共替换 {changed} 处", 5000)
 
     # ================= 导出 =================
-    def _export_items(self) -> list[SentenceData]:
-        self._save_current()
-        sources = {}
-        if self.project.csv_file:
-            sources = {it.name: it for it in read_csv_items(self.project.csv_file)}
+    def _export_items(self, excluded=()) -> list[SentenceData]:
+        if not self._save_current():
+            raise ValueError("当前句尚未保存，操作已取消")
         items = []
         for name in self._sentences:
+            if name in excluded:
+                continue
             data = (self.editor.data if self.editor and name == self.editor.name
-                    else self._sentence_data(name, sources.get(name)))
+                    else self._sentence_data(name))
             if not valid_clip_name(name):
                 raise ValueError(f"无效的句名：{name}")
             items.append(data)
@@ -1915,7 +2110,7 @@ class MainWindow(QMainWindow):
             return
         data = self.editor.data
         filename, _ = QFileDialog.getSaveFileName(
-            self, "导出当前句 .ds 文件", str(self.project.root / f"{data.name}.ds"), "DiffSinger (*.ds)")
+            self, "导出当前句 .ds 文件", str(self.project.dataset_dir / f"{data.name}.ds"), "DiffSinger (*.ds)")
         if not filename:
             return
         path = pathlib.Path(filename)
@@ -1925,9 +2120,10 @@ class MainWindow(QMainWindow):
                     self, "覆盖导出", f"{path} 已存在，将覆盖，继续？") != QMessageBox.Yes:
                 return
         try:
-            self.tier_bar.finish_inline()
+            if not self._save_current():
+                return
             export_ds(path.parent, [data], self._classifier, f0_dir=self.project.f0_dir,
-                      filename=path.name)
+                      wav_dir=self.project.wav_dir, filename=path.name)
             self._log(f"导出当前句 .ds {data.name} → {path}")
             QMessageBox.information(self, "导出完成", f"已导出当前句到\n{path}")
         except ExportValidationError as e:
@@ -1940,7 +2136,7 @@ class MainWindow(QMainWindow):
         if self.project is None or not self._sentences:
             return
         folder = QFileDialog.getExistingDirectory(
-            self, f"批量导出 {extension}（每句一个文件）", str(self.project.root))
+            self, f"批量导出 {extension}（每句一个文件）", str(self.project.dataset_dir))
         if not folder:
             return
         out = pathlib.Path(folder)
@@ -1955,7 +2151,8 @@ class MainWindow(QMainWindow):
             ) != QMessageBox.Yes:
                 return
             if extension == "ds":
-                export_ds(out, items, self._classifier, f0_dir=self.project.f0_dir)
+                export_ds(out, items, self._classifier, f0_dir=self.project.f0_dir,
+                          wav_dir=self.project.wav_dir)
             else:
                 for path, data in zip(paths, items):
                     write_edited_textgrid(path, data.phones, data.words, include_texts=False)
@@ -1967,95 +2164,37 @@ class MainWindow(QMainWindow):
             self._log(f"导出 {extension} 失败：{e}")
             QMessageBox.critical(self, "导出失败", str(e))
 
-    def _export(self):
-        """标准工程：导出数据集 → `<所选文件夹>/<音色名>/raw/{wavs/*.wav, transcriptions.csv}`。
-
-        音色名由弹窗给（**必填**，预填上次用的名字；改了就记回工程，下次不用重写）。
-        """
+    def _export_csv(self, *, pitch=False):
         if self.project is None:
             return
-        if self.project.is_refurbish:      # 菜单项已按类型禁用；兜底转到「导出 CSV」
-            self._export_csv()
+        excluded = self.project.pitch_excluded if pitch else self.project.excluded
+        title = "导出音高训练 CSV" if pitch else "导出 CSV"
+        if not any(name not in excluded for name in self._sentences):
+            column = "用于音高" if pitch else "采用"
+            QMessageBox.information(self, title, f"请先在「{column}」列勾选要导出的句子。")
             return
-        voice, ok = QInputDialog.getText(
-            self, "导出数据集",
-            f"音色名称（导出到 <所选文件夹>/<音色名称>/raw/）：",
-            text=self.project.voice_name or self.project.name)
-        if not ok:
-            return
-        voice = _safe_name(voice)
-        if not voice:
-            QMessageBox.warning(self, "音色名称必填", "音色名称不能为空，导出已取消。")
-            return
-        folder = QFileDialog.getExistingDirectory(
-            self, f"选择导出文件夹（将生成 {voice}/raw/…）",
-            str(self.project.root))       # 默认停在**工程所在文件夹**（两类工程一致）
-        if not folder:
-            return
-        out = pathlib.Path(folder) / voice / "raw"
-        if self.project.voice_name != voice:      # 记住音色名（下次导出预填）
-            self.project.voice_name = voice
-            self.project.save()
-        csv_path = out / "transcriptions.csv"
-        if csv_path.exists() or (out / _EXPORT_AUDIO_DIR).exists():
-            ret = QMessageBox.question(
-                self, "覆盖导出", f"{out} 下已存在导出内容，将覆盖，继续？")
-            if ret != QMessageBox.Yes:
-                return
-        try:
-            classifier = self.project.make_classifier()
-            items = self._export_items()
-            unknown = unknown_report(items, classifier)
-            if unknown:
-                ret = QMessageBox.question(
-                    self, "未命中音素",
-                    "以下音素不在元辅表中（可能与训练配置不一致）：\n"
-                    + ", ".join(unknown) + "\n\n仍继续导出？")
-                if ret != QMessageBox.Yes:
-                    return
-            # 词/音符切分的软提示一律不再展示（MIDI 怎么改属于标注者自己的事，
-            # 不该由工具事后点评）；硬校验仍在 export_dataset 内部执行，不合规照样拒写。
-            csv_path = export_dataset(out, items, classifier, self.project.wav_dir)
-            self._log(f"导出 {len(items)} 句 → {csv_path}")
-            QMessageBox.information(
-                self, "导出完成",
-                f"已导出 {len(items)} 句：\n{csv_path}\n{(out / _EXPORT_AUDIO_DIR)}")
-        except ExportValidationError as e:
-            self._show_export_errors(e)
-        except Exception as e:
-            self._log(f"导出失败：{e}")
-            QMessageBox.critical(self, "导出失败", str(e))
-
-    def _export_csv(self):
-        """翻新工程：把修正后的数据导出为一个新 csv（默认 `<工程名>_fixed.csv`）。
-
-        对话框默认停在**工程所在文件夹**，文件名默认 `<工程名>_fixed.csv`；要用新 csv
-        替换数据集，由用户在对话框里自行选到数据目录（属显式操作，不替用户做决定）。
-        写盘前逐句按 convert_ds 硬规则校验，不过则拒绝写出。
-        """
-        if self.project is None or not self.project.is_refurbish:
-            return
-        default = str(self.project.root / f"{self.project.name}_fixed.csv")
+        filename = "transcriptions-pitch.csv" if pitch else "transcriptions-export.csv"
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 CSV（可自行选到数据目录以替换原 csv）", default,
-            "CSV 文件 (*.csv);;所有文件 (*)")
+            self, title, str(self.project.dataset_dir / filename), "CSV 文件 (*.csv);;所有文件 (*)")
         if not path:
             return
         out = pathlib.Path(path)
+        if out.suffix.lower() != ".csv":
+            out = pathlib.Path(path + ".csv")
         if out.exists():
             ret = QMessageBox.question(self, "覆盖导出", f"{out} 已存在，将覆盖，继续？")
             if ret != QMessageBox.Yes:
                 return
         try:
-            items = self._export_items()
+            items = self._export_items(excluded)
             csv_path = write_csv(out, items, self._classifier)
-            self._log(f"导出 CSV {len(items)} 句 → {csv_path}")
+            self._log(f"{title} {len(items)} 句 → {csv_path}")
             QMessageBox.information(
                 self, "导出完成", f"已导出 {len(items)} 句：\n{csv_path}")
         except ExportValidationError as e:
             self._show_export_errors(e)
         except Exception as e:
-            self._log(f"导出 CSV 失败：{e}")
+            self._log(f"{title} 失败：{e}")
             QMessageBox.critical(self, "导出失败", str(e))
 
     def _show_export_errors(self, error: ExportValidationError):
@@ -2068,51 +2207,39 @@ class MainWindow(QMainWindow):
 
     # ================= 保存工程（Ctrl+S） =================
     def _save_project(self):
-        """把当前句编辑落盘，并把工程进度（已编辑 / 停留句）+ 软件级设置与布局一起写回。
-
-        工程侧车与软件级设置平时已随编辑自动落盘（见 _on_edited / _auto_save_layout），
-        Ctrl+S 给的是一次「显式、立刻、可见反馈」的全量保存。
-        """
         if self.project is None:
             self.statusBar().showMessage("没有打开工程，无法保存", 4000)
-            return
-        try:
-            self._save_current()
-            self._capture_layout()
-            self.project.save()          # 同时写 app_settings.json（软件级设置 / 布局）
-        except Exception as e:
-            self._log(f"保存工程失败: {e}")
-            QMessageBox.critical(self, "保存失败", str(e))
-            return
+            return False
+        if self._dragging():
+            self._save_after_drag = True
+            self.statusBar().showMessage("将在拖动结束后保存工程")
+            return False
+        if not self._save_current(full=True):
+            return False
         self._log(f"保存工程 {self.project.name}")
         self.statusBar().showMessage(f"已保存工程「{self.project.name}」", 4000)
+        return True
 
-    # ================= 回写 TextGrid =================
-    def _writeback_tg(self):
+    def _export_current_tg(self):
         if self.project is None or self.editor is None:
             return
-        name = self._current
-        if self.project.is_refurbish:
-            filename, _ = QFileDialog.getSaveFileName(
-                self, "导出当前句 TextGrid（words / phones）",
-                str(self.project.root / f"{name}.TextGrid"), "TextGrid (*.TextGrid)")
-            if not filename:
-                return
-            path = pathlib.Path(filename)
-        else:
-            path = self.project.tg_dir / f"{name}.TextGrid"
-            if QMessageBox.question(self, "回写 TextGrid",
-                                    f"将用当前编辑结果覆盖源文件 {path}，继续？") != QMessageBox.Yes:
-                return
+        name = self.editor.name
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "导出当前句 TextGrid", str(self.project.dataset_dir / f"{name}.TextGrid"),
+            "TextGrid (*.TextGrid)")
+        if not filename:
+            return
+        path = pathlib.Path(filename)
         try:
-            self._save_current()
+            if not self._save_current():
+                return
             write_edited_textgrid(path, self.editor.phones, self.editor.words, self.editor.texts,
                                   include_texts=bool(self.editor.texts))
             self._log(f"写出 TextGrid {name}")
             QMessageBox.information(self, "完成", f"已写出 {path}")
         except Exception as e:
-            self._log(f"回写失败 {name}: {e}")
-            QMessageBox.critical(self, "回写失败", str(e))
+            self._log(f"导出 TextGrid 失败 {name}: {e}")
+            QMessageBox.critical(self, "导出失败", str(e))
 
     # ================= 播放 =================
     def _set_play_pos(self, t: float):
@@ -2168,6 +2295,8 @@ class MainWindow(QMainWindow):
     def _log_static(project: Project, msg: str):
         try:
             path = project.work_dir / "run.log"
+            if not project.dataset_dir.is_dir():
+                return
             path.parent.mkdir(parents=True, exist_ok=True)
             ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             with open(path, "a", encoding="utf8") as f:
@@ -2176,15 +2305,13 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event):
-        self._save_current()
-        try:
-            self._capture_layout()      # 关闭时记住面板长宽 / 钢琴窗纵高
-            if self.project is not None:
-                self.project.save()     # （同时会把软件级设置与布局写回 app_settings.json）
-            else:
-                save_app_settings(self.app_settings, self.app_layout)
-        except Exception:
-            pass
+        if self.project is not None:
+            if not self._save_current(full=True, leaving=True):
+                event.ignore()
+                return
+        else:
+            self._capture_layout()
+            self._save_preferences()
         self.audio.stop()
         self.audio.close()              # 释放常驻的试听流
         if self.worker is not None:

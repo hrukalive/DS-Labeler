@@ -62,21 +62,28 @@ def main() -> int:
     app.setOrganizationName("DS-Labeler")
     apply_theme(app)
 
-    win = MainWindow()
     if sys.argv[1:] == ["--self-test"]:
         _self_test()
         return 0
+    win = MainWindow()
     win.show()
+    if len(sys.argv) == 2 and os.path.exists(sys.argv[1]):
+        win._open_project_at(sys.argv[1])
 
     return app.exec()
 
 
 def _self_test() -> None:
-    """用 1 秒合成音检查发布包的内置词典、音频依赖和三个外置模型。"""
+    """用临时数据集检查发布包的工程读写、内置词典和三个外置模型。"""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
     import numpy as np
+    import soundfile as sf
     from core.curve import MouthCurveExtractor
     from core.paths import GAME_MODEL_DIR, MOUTH_MODEL, RMVPE_MODEL
     from core.phonemes import PhonemeClassifier
+    from core.project import KIND_REFURBISH, Project, find_refurbish_project
+    from core.sentence import SentenceData
     from core.spectrogram import spec_from_audio
     from engine.f0 import F0Extractor
     from engine.game import GameNoteAligner
@@ -96,6 +103,24 @@ def _self_test() -> None:
         curve = MouthCurveExtractor(MOUTH_MODEL).extract(tone, sr)
         assert len(curve) >= 50 and np.isfinite(curve).all()
         report += f"R3MOE {len(curve)} frames\n"
+    with TemporaryDirectory() as tmp:
+        dataset = Path(tmp) / "voice" / "raw"
+        (dataset / "wavs").mkdir(parents=True)
+        sf.write(dataset / "wavs" / "tone.wav", tone, sr)
+        csv = dataset / "transcriptions.csv"
+        csv.write_text("name,ph_seq,ph_dur\ntone,a,1\n", encoding="utf8")
+        project = Project.create(csv, csv.name, kind=KIND_REFURBISH)
+        assert project.project_file.parent == dataset / "refurbish"
+        data = project.source_sentence("tone")
+        data.phones = [(0, 1, "changed")]
+        project.save_sentence(data)
+        project.excluded.add("tone")
+        project.save_progress()
+        moved = dataset.parent.rename(Path(tmp) / "moved")
+        reopened = find_refurbish_project(moved)
+        assert reopened.dataset_dir == moved / "raw" and "tone" in reopened.excluded
+        assert SentenceData.load(reopened.sentence_work_file("tone")).phones == data.phones
+        report += "Dataset move and reopen OK\n"
     log = ROOT / ".dsl" / "self-test.log"
     log.parent.mkdir(exist_ok=True)
     log.write_text(report, encoding="utf8")

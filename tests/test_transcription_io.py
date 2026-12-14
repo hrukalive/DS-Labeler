@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from core.csv_io import parse_note_token, read_csv_items, read_csv_names, write_csv
 from core.export import ExportValidationError, export_dataset, export_ds
 from core.notes import Note
+from core.recording import file_version
 from core.sentence import SentenceData
 from core.textgrid_io import parse_textgrid, tier_items, write_edited_textgrid
 from engine.f0 import save_f0
@@ -55,8 +56,11 @@ class TranscriptionIOTests(unittest.TestCase):
         self.assertEqual(row["note_slur"], "0 0 1 0")
         self.assertEqual(read_csv_items(fixed)[0].words, item.words)
 
-        save_f0(self.root / "歌.npz", np.array([0, 220.1]), np.array([True, False]))
-        out = export_ds(self.root / "ds", [item], None, f0_dir=self.root)
+        wav = self.root / "歌.wav"
+        wav.touch()
+        save_f0(self.root / "歌.npz", np.array([0, 220.1]), np.array([True, False]),
+                version=file_version(wav))
+        out = export_ds(self.root / "ds", [item], None, f0_dir=self.root, wav_dir=self.root)
         segment, = json.loads((out / "歌.ds").read_text(encoding="utf8"))
         row.pop("name")
         self.assertEqual(segment, {"offset": 0., "text": row["ph_seq"], **row,

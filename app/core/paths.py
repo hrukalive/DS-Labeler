@@ -6,7 +6,7 @@ import os
 import pathlib
 import sys
 
-# 单文件运行时，只有内置资源位于临时解包目录。模型和用户数据留在 EXE 旁。
+# 单文件运行时，只有内置资源位于临时解包目录。模型和软件设置留在 EXE 旁。
 APP_DIR = pathlib.Path(__file__).resolve().parents[1]
 if "__compiled__" in globals():
     ROOT = pathlib.Path(sys.argv[0]).resolve().parent
@@ -22,12 +22,6 @@ MODELS_DIR = ROOT / "models"
 # 默认落软件根目录；可用环境变量 DSL_APP_SETTINGS 改到别处（回归测试隔离用）。
 APP_SETTINGS_FILE = pathlib.Path(
     os.environ.get("DSL_APP_SETTINGS") or (ROOT / "app_settings.json"))
-
-# 翻新工程（旧数据集，csv + wavs）的**私有存储根**：工程文件与 F0 缓存都落这里，
-# 绝不往数据目录里写任何东西（那是上游流水线的领地）。
-# 默认落软件根目录 `refurbish/`；可用环境变量 DSL_REFURBISH_HOME 改到别处（回归测试隔离用）。
-REFURBISH_DIR = pathlib.Path(
-    os.environ.get("DSL_REFURBISH_HOME") or (ROOT / "refurbish"))
 
 # 推理模型
 RMVPE_MODEL = MODELS_DIR / "rmvpe" / "rmvpe.onnx"

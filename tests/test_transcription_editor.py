@@ -1,5 +1,6 @@
 """CSV project menu actions, legacy edits and async GAME results."""
 import copy
+import csv
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import QApplication, QTreeWidgetItem
 from core import edit
 from core.notes import Note
 from core.project import KIND_REFURBISH, Project
+from core.recording import file_version
 from core.sentence import SentenceData
 from core.textgrid_io import parse_textgrid
 from engine.f0 import save_f0
@@ -35,7 +37,7 @@ class TranscriptionEditorTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        home = patch("core.project.REFURBISH_DIR", self.root / "work")
+        home = patch("core.project.APP_SETTINGS_FILE", self.root / "settings.json")
         home.start()
         self.addCleanup(home.stop)
         p = Project(self.root, kind=KIND_REFURBISH, csv_rel="transcriptions.csv")
@@ -59,6 +61,85 @@ class TranscriptionEditorTests(unittest.TestCase):
         w.editor = edit.EditModel(w._sentence_data(w._current))
         w.tier_bar.set_model(w.editor)
         w._update_tier_bar()
+
+    def test_project_menu_and_two_csv_selections_use_live_and_saved_data(self):
+        w = self.win
+        menu = w.menuBar().actions()[0].menu()
+        self.assertEqual([a.text() for a in menu.actions() if "导出" in a.text()], [
+            "导出 CSV…", "导出音高训练 CSV…", "导出当前句 TextGrid…", "导出当前句 .ds 文件…",
+            "批量导出 TextGrid…", "批量导出 .ds 文件…",
+        ])
+        source = w.project.csv_file.read_bytes()
+        w.project.excluded.add("first")
+        w.project.pitch_excluded.add("second")
+        w.tier_bar.edit_phone(1)
+        w.tier_bar._inline.setText("s")
+        with (patch("ui.main_window.QFileDialog.getSaveFileName",
+                    side_effect=lambda parent, title, path, kind: (path, "")),
+              patch("ui.main_window.QMessageBox.information") as success,
+              patch("ui.main_window.QMessageBox.critical") as error):
+            w.a_export_csv.trigger()
+            w.a_pitch_csv.trigger()
+            error.assert_not_called()
+            self.assertEqual(success.call_count, 2)
+        for filename, name, phones, words in (
+            ("transcriptions-export.csv", "second", "AP", "SP"),
+            ("transcriptions-pitch.csv", "first", "AP s en", "AP 深"),
+        ):
+            with (self.root / filename).open(encoding="utf8", newline="") as file:
+                row, = csv.DictReader(file)
+            self.assertEqual((row["name"], row["ph_seq"], row["word_seq"]), (name, phones, words))
+        self.assertEqual(w.project.csv_file.read_bytes(), source)
+        self.assertEqual([d.name for d in w._export_items()], ["first", "second"])
+
+    def test_empty_csv_selection_does_not_overwrite_and_excluded_bad_row_is_skipped(self):
+        w = self.win
+        w.project.excluded.update(w._sentences)
+        with (patch("ui.main_window.QFileDialog.getSaveFileName") as save,
+              patch("ui.main_window.QMessageBox.information") as info):
+            w.a_export_csv.trigger()
+            save.assert_not_called()
+            info.assert_called_once()
+        w.project.excluded.remove("first")
+        csv_file = w.project.csv_file
+        csv_file.write_text(csv_file.read_text(encoding="utf8").replace("second,SP,1,", "second,SP,x,"),
+                            encoding="utf8")
+        self.assertEqual([d.name for d in w._export_items(w.project.excluded)], ["first"])
+
+    def test_standard_project_allows_both_csv_and_save_as_textgrid(self):
+        w = self.win
+        w.project = Project(self.root)
+        w._sentences = ["first"]
+        w._apply_kind()
+        w._update_tier_bar()
+        w.editor.data.texts = [(0, 1, "深")]
+        with (patch("ui.main_window.QFileDialog.getSaveFileName",
+                    side_effect=lambda parent, title, path, kind: (path, "")),
+              patch("ui.main_window.QMessageBox.information") as success,
+              patch("ui.main_window.QMessageBox.critical") as error):
+            for action in (w.a_export_csv, w.a_pitch_csv, w.a_tg):
+                self.assertTrue(action.isEnabled())
+                action.trigger()
+            error.assert_not_called()
+            self.assertEqual(success.call_count, 3)
+        self.assertEqual(parse_textgrid(self.root / "first.TextGrid").texts.marks, ["深"])
+        self.assertFalse(w.project.tg_dir.exists())
+
+    def test_new_phone_keeps_input_focus_when_piano_locks(self):
+        w = self.win
+        w.state.set_duration(1)
+        w.show()
+        self.app.processEvents()
+        bar = w.tier_bar
+        QTest.mouseClick(bar, Qt.LeftButton, Qt.AltModifier, QPoint(round(bar._x(.7)), bar.height() - 12))
+        self.app.processEvents()
+        self.assertFalse(w.view.isEnabled())
+        self.assertTrue(bar._inline.hasFocus())
+        self.assertEqual(bar._inline.selectedText(), "en")
+        self.assertEqual(w.state.sel_phone, 3)
+        QTest.keyClicks(bar._inline, "eng")
+        QTest.keyClick(bar._inline, Qt.Key_Return)
+        self.assertEqual([p[2] for p in w.editor.phones], ["AP", "sh", "en", "eng"])
 
     def test_current_and_bulk_exports_use_the_same_working_tiers(self):
         w = self.win
@@ -89,7 +170,10 @@ class TranscriptionEditorTests(unittest.TestCase):
     def test_current_ds_uses_live_edits_and_original_pitch_cache_only(self):
         w = self.win
         self.assertTrue(w.a_current_ds.isEnabled())
-        save_f0(w.project.f0_dir / "first.npz", np.array([0, 235.4]), np.array([True, False]))
+        wav = w.project.wav_file("first")
+        wav.touch()
+        save_f0(w.project.f0_dir / "first.npz", np.array([0, 235.4]), np.array([True, False]),
+                version=file_version(wav))
         w.tier_bar._start_inline(w.tier_bar.rows[-1], 1)
         w.tier_bar._inline.setText("s")
         path = self.root / "renamed.ds"
