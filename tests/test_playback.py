@@ -8,16 +8,18 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
+import numpy as np
 import onnxruntime  # noqa: F401 - must load before Qt on Windows
 from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QToolButton
 
 from core.edit import EditModel
 from core.notes import Note
 from core.project import ProjectSettings
 from core.sentence import SentenceData
+from core.spectrogram import SpecData
 from ui.main_window import MainWindow
 from ui.views import GUTTER
 
@@ -132,6 +134,55 @@ class PlaybackTests(unittest.TestCase):
                                       Qt.NoButton, Qt.ShiftModifier, Qt.NoScrollPhase, False))
         self.assertAlmostEqual(w.state.t0, 2.6)
         self.assertLess(w.view.pitch_center, center)
+
+    def test_alt_wheel_adjusts_and_resets_each_panel_independently(self):
+        w = self.win
+        wave, spec = w.wave, w.spec_view
+        w.app_settings.wave_panel = True
+        w._apply_panes()
+        w.show()
+        self.app.processEvents()
+        samples = np.tile([-.5, .5], 10000)
+        samples[0] = 1.0
+        wave.set_audio(samples, 2000)
+        spec.set_spec(SpecData(np.full((2, 10), 100, np.uint8), fps=1, sr=2000))
+        spec.set_cmap("gray")
+
+        def scroll(panel, delta):
+            pos = QPointF(200, 30)
+            panel.wheelEvent(QWheelEvent(pos, pos, QPoint(), QPoint(0, delta),
+                                         Qt.NoButton, Qt.AltModifier, Qt.NoScrollPhase, False))
+            self.app.processEvents()
+
+        def pixel(panel):
+            image = panel.grab().toImage()
+            return image.pixelColor(image.width() * 3 // 4, image.height() // 4).blue()
+
+        baseline = pixel(wave), pixel(spec)
+        scroll(wave, 120)
+        self.assertGreater(pixel(wave), baseline[0])
+        self.assertEqual(pixel(spec), baseline[1])
+        scroll(wave, -120)
+        self.assertTrue(wave.findChild(QToolButton).isHidden())
+        self.assertEqual(pixel(wave), baseline[0])
+        scroll(wave, -120)
+        scroll(spec, -120)
+        self.assertLess(pixel(spec), baseline[1])
+        scroll(spec, 240)
+        self.assertGreater(pixel(spec), baseline[1])
+        for panel, original in zip((wave, spec), baseline):
+            button = panel.findChild(QToolButton)
+            self.assertEqual(button.text(), "还原")
+            self.assertTrue(button.isVisible())
+            self.assertEqual(panel.rect().bottomRight() - button.geometry().bottomRight(), QPoint(8, 8))
+            QTest.mouseClick(button, Qt.LeftButton)
+            self.assertTrue(button.isHidden())
+            self.assertEqual(pixel(panel), original)
+        self.assertEqual((w.state.t0, w.state.span), (2, 4))
+        self.assertFalse(w.editor.dirty)
+        row = w.view.KEY_H
+        scroll(w.view, 120)
+        self.assertGreater(w.view.KEY_H, row)
 
     def test_clicking_phone_labels_opens_same_tier_box(self):
         w = self.win

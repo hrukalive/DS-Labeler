@@ -87,7 +87,7 @@ class PhoneLabelTests(unittest.TestCase):
         self.assertEqual(self.edits, [1])
         self.assertEqual(self.seeks, [])
 
-    def test_dragging_boundary_and_modifier_click_do_not_enter_editor(self):
+    def test_only_modifier_split_requests_inline_editor(self):
         wave, curve, spec = self.canvases
         start = QPoint(GUTTER + 203, 8)
         end = QPoint(GUTTER + 240, 8)
@@ -95,12 +95,14 @@ class PhoneLabelTests(unittest.TestCase):
         QTest.mouseMove(wave, end)
         QTest.mouseRelease(wave, Qt.LeftButton, pos=end)
         self.assertEqual(self.model.phones[1][0], 1.2)
-        with patch("ui.views.QInputDialog.getText", return_value=("x", True)):
+        self.assertEqual(self.edits, [])
+        with patch("ui.views.QInputDialog.getText") as prompt:
             QTest.mouseClick(curve, Qt.LeftButton, Qt.ControlModifier, QPoint(GUTTER + 250, 8))
-        self.assertEqual(self.model.phones[1][2], "x")
+            prompt.assert_not_called()
+        self.assertEqual(self.model.phones[1], (1.2, 1.25, "zh/sh"))
         previews = []
         spec.sig_play_phoneme.connect(lambda s, e: previews.append((s, e)))
         QTest.mouseClick(spec, Qt.RightButton, pos=QPoint(GUTTER + 255, 8))
         self.assertEqual(previews, [(1.25, 2)])
-        self.assertEqual(self.edits, [])
+        self.assertEqual(self.edits, [1])
         self.assertEqual(self.seeks, [])

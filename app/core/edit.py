@@ -536,28 +536,48 @@ def mut_move_tier_time(md: EditModel, tier: str, old_t: float, new_t: float) -> 
     return new_t
 
 
+def word_split_points(md: EditModel):
+    """虚线与实际切词共用分界。没有词层的旧 CSV 从整句开始切。"""
+    if not md.words:
+        for t, _, _ in md.phones[1:]:
+            yield 0, t
+        return
+    for k, indices in enumerate(word_phone_groups(md.phones, md.words)):
+        s, e, _ = md.words[k]
+        for i in indices[1:]:
+            t = md.phones[i][0]
+            if s + EPS < t < e - EPS:
+                yield k, t
+
+
 def word_split_point(md: EditModel, index: int, position: float) -> float | None:
-    if not 0 <= index < len(md.words):
-        return None
-    s, e, _ = md.words[index]
-    indices = word_phone_groups(md.phones, md.words)[index]
-    splits = (md.phones[i][0] for i in indices[1:])
-    return min((t for t in splits if s + EPS < t < e - EPS),
+    return min((t for k, t in word_split_points(md) if k == index),
                key=lambda t: abs(t - position), default=None)
 
 
-def split_word(model: EditModel, index: int, position: float, name: str, *, left=False) -> bool:
-    """在词内最近的音素分界切开，原词名留在另一侧。"""
-    t = word_split_point(model, index, position)
-    name = name.strip()
-    if t is None or not name:
-        return False
-    before = model.snapshot()
-    s, e, mark = model.words[index]
-    model.words[index:index + 1] = [(s, t, name if left else mark), (t, e, mark if left else name)]
+def _refresh_words_ref(model: EditModel) -> None:
     # 同步标准工程的基线，避免音素归属变化覆盖刚输入的词名。
     model.data.words_ref = [[model.phones[i][2] for i in group]
                             for group in word_phone_groups(model.phones, model.words)]
+
+
+def split_word(model: EditModel, index: int, position: float, name: str | None = None, *, left=False) -> bool:
+    """在词内最近的音素分界切开，原词名留在另一侧。"""
+    t = word_split_point(model, index, position)
+    if t is None or (name is not None and not name.strip()):
+        return False
+    before = model.snapshot()
+    if model.words:
+        s, e, mark = model.words[index]
+    else:
+        s, e, mark = model.phones[0][0], model.phones[-1][1], ""
+    name = mark if name is None else name.strip()
+    model.words[index:index + 1] = [(s, t, name if left else mark), (t, e, mark if left else name)]
+    _refresh_words_ref(model)
+    if not mark:
+        for k in (index, index + 1):
+            a, b, label = model.words[k]
+            model.words[k] = (a, b, label or " ".join(model.data.words_ref[k]))
     return model.commit_snapshot("切分词", before)
 
 
@@ -816,6 +836,64 @@ def rename_phone(model: EditModel, index: int, name: str) -> bool:
         return False
     model.run("重命名音素", lambda md: mut_rename_phone(md, index, name))
     return True
+
+
+def _replace_pause_word(model: EditModel, index: int, pauses) -> None:
+    """SP/AP 单独成词。和歌词共用一个词时，保留剩余音素和原歌词。"""
+    if not model.words:
+        model.words = list(model.phones)
+    groups = word_phone_groups(model.phones, model.words)
+    k = next(i for i, group in enumerate(groups) if index in group)
+    start, end, mark = model.words[k]
+    names = [model.phones[i][2] for i in groups[k]]
+    offset = groups[k].index(index)
+    if mark in ("SP", "AP", " ".join(names), "_".join(names)):
+        mark = ""
+    words = list(pauses)
+    if offset:
+        words.insert(0, (start, pauses[0][0], mark or " ".join(names[:offset])))
+        mark = ""  # 词中间的停顿把歌词切成两段，原文只保留一次。
+    if offset + 1 < len(names):
+        words.append((pauses[-1][1], end, mark or " ".join(names[offset + 1:])))
+    model.words[k:k + 1] = words
+
+
+def edit_pause(model: EditModel, index: int, left: str, right: str | None = None,
+               *, position: float | None = None) -> bool:
+    """互换 SP/AP，或在点击处同时切分音素、词和音符组。"""
+    if not 0 <= index < len(model.phones):
+        return False
+    start, end, old = model.phones[index]
+    if old not in ("SP", "AP") or left not in ("SP", "AP"):
+        return False
+    if right is None:
+        if left == old:
+            return False
+        pauses = [(start, end, left)]
+    else:
+        if ({left, right} != {"SP", "AP"} or position is None or
+                not start + MIN_PHONE_DUR <= position <= end - MIN_PHONE_DUR):
+            return False
+        pauses = [(start, position, left), (position, end, right)]
+
+    before = model.snapshot()
+    counts = model.data.ph_num
+    if not counts:
+        counts[:] = word_phone_counts(model.phones, model.words) or [1] * len(model.phones)
+        model.data.game_required = True
+    if right is not None:
+        # SP/AP 可与后续辅音同组，只在点击处新增分界。
+        cuts = [0, *accumulate(counts)]
+        k = next(i for i, stop in enumerate(cuts[1:]) if index < stop)
+        if not _split_block_note(model, k, position):
+            model.restore(before)
+            return False
+        counts[k:k + 1] = [index + 1 - cuts[k], cuts[k + 1] - index]
+        model.data.game_required = True
+    _replace_pause_word(model, index, pauses)
+    model.phones[index:index + 1] = pauses
+    _refresh_words_ref(model)
+    return model.commit_snapshot("切分 SP/AP" if right else "互换 SP/AP", before)
 
 
 # ======================================================================

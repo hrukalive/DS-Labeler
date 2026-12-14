@@ -15,7 +15,7 @@
   双击词或音素原位改名，Tab 跳到下一项。双击音符切分，双击时间区域播放，单击定位并暂停
   中键：拖拽平移（内容跟手，三面板方向一致；钢琴窗可上下自由平移）
   滚轮水平滚动，Shift+滚轮在钢琴窗中竖向滚动，
-           Ctrl+滚轮=时间轴缩放、Alt+滚轮=音高行高缩放（仅钢琴卷帘窗）
+           Ctrl+滚轮=时间轴缩放、Alt+滚轮=调整波形大小、频谱亮度或钢琴卷帘行高
   右键菜单；Ctrl+Z 撤销、Ctrl+Y / Ctrl+Shift+Z 重做
 """
 from __future__ import annotations
@@ -28,7 +28,9 @@ from PySide6.QtGui import (
     QPainter, QColor, QPen, QFont, QFontMetricsF, QImage, QPolygonF, QLinearGradient,
     QBrush, QPainterPath,
 )
-from PySide6.QtWidgets import QApplication, QWidget, QInputDialog, QLineEdit, QMenu, QMessageBox
+from PySide6.QtWidgets import (
+    QApplication, QWidget, QInputDialog, QLineEdit, QMenu, QToolButton, QVBoxLayout,
+)
 
 from core import edit
 from core.edit import EditModel
@@ -93,7 +95,9 @@ class _TimelineWidget(QWidget):
     sig_seek = Signal(float)
     sig_play_from = Signal(float)
     sig_changed = Signal()
-    sig_phone_selected = Signal(int)
+    sig_drag_finished = Signal()   # 即使拖回原位，也要让挂起的保存继续
+    sig_edit_phone = Signal(int)
+    sig_viewport = Signal()        # 视窗或拖动预览变化，通知其余面板同步重绘
 
     def __init__(self, state: "ViewState", parent=None):
         super().__init__(parent)
@@ -103,33 +107,33 @@ class _TimelineWidget(QWidget):
         self._click_pos: QPointF | None = None
 
     def _try_split_phone(self, event, t: float) -> bool:
-        """修饰键点击即占用本次操作；即使取消输入，也不跳转播放头。"""
+        """先切分，再把新的一侧交给 phones 行原位输入。"""
         mods = event.modifiers()
         if self.model is None or mods not in (Qt.ControlModifier, Qt.AltModifier):
             return False
         self._click_pos = None
         i = self.model.phone_index_at(t)
-        if i < 0:
-            return True
-        s, e, mark = self.model.phones[i]
-        if not s + edit.MIN_PHONE_DUR <= t <= e - edit.MIN_PHONE_DUR:
-            return True
         left = mods == Qt.ControlModifier
-        side = "左" if left else "右"
-        name, ok = QInputDialog.getText(self, f"切分音素 {mark}", f"切分点{side}侧的新音素名：")
-        if not ok:
-            return True
-        name = name.strip()
-        if len(name.split()) != 1:
-            QMessageBox.warning(self, "无效音素名", "请输入一个不含空格的音素名。")
-            return True
-        if edit.split_phone(self.model, i, t, name, left=left):
+        if edit.split_phone(self.model, i, t, left=left):
             self.state.sel_tier, self.state.sel_tier_idx = "", -1
             self.state.sel_phone, self.state.sel_note = i if left else i + 1, -1
-            self.sig_phone_selected.emit(self.state.sel_phone)
             self.sig_changed.emit()
+            self.sig_edit_phone.emit(self.state.sel_phone)
             self.update()
         return True
+
+    def _finish_drag(self, label: str | None = None) -> bool:
+        if label is None:
+            self.model.restore(self._drag["before"])
+            changed = False
+        else:
+            changed = self.model.commit_snapshot(label, self._drag["before"])
+        self._drag = None
+        self.sig_viewport.emit()
+        if changed:
+            self.sig_changed.emit()
+        self.sig_drag_finished.emit()
+        return changed
 
     def _finish_click(self, event, changed: bool):
         pos, self._click_pos = self._click_pos, None
@@ -149,7 +153,9 @@ class _TimelineWidget(QWidget):
                 or not GUTTER <= pos.x() < self.width()):
             return
         # 双击后的松手不再按单击处理，否则刚开始播放就会暂停。
-        self._click_pos = self._drag = None
+        self._click_pos = None
+        if self._drag is not None:
+            self._finish_drag()
         self._double_click(pos, self.state.x_to_t(pos.x() - GUTTER, self.width() - GUTTER))
 
     def _double_click(self, pos, t):
@@ -159,9 +165,9 @@ class _TimelineWidget(QWidget):
 class TierBar(_TimelineWidget):
     """层信息条，支持词和音素原位编辑，words / ph_num 边界吸附音素切分点。"""
 
+    sig_phone_selected = Signal(int)
     sig_tier_selected = Signal(str, int)
     sig_status = Signal(str)
-    sig_viewport = Signal()          # 中键平移后通知其余面板同步重绘
 
     _COLORS = {"texts": "#8fd0ff", "words": "#a6e3a1", "phones": "#ffd45a", "ph_num": "#cba6f7"}
 
@@ -175,9 +181,10 @@ class TierBar(_TimelineWidget):
         self.setFixedHeight(_TierRow.ROW_H * max(1, len(self.rows)))
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.ClickFocus)  # 定位后空格播放，避免仍在搜索框里输入空格
-        self.setToolTip("双击词或音素原位编辑，Tab 转到下一项。右键词或音素可删除。\n"
-                        "Ctrl+单击在左侧添加，Alt+单击在右侧添加。\n"
+        self.setToolTip("双击词或音素原位编辑，Tab 转到下一项。右键可删除，SP/AP 还可互换或切分。\n"
+                        "点词层虚线或音素，Ctrl+单击在左侧添加，Alt+单击在右侧添加。\n"
                         "拖动 ph_num 分界线新增分组，Ctrl+拖动调整相邻两组，拖至归零删除该组。")
+        self.sig_edit_phone.connect(self.edit_phone)
         self._editing = None
         self._inline = QLineEdit(self)
         self._inline.hide()
@@ -233,10 +240,11 @@ class TierBar(_TimelineWidget):
         if self._editing is None:
             return
         row, i = self._editing
-        if i >= len(row.items):
+        items = self.model.phones if row.name == "phones" else self.model.words
+        if i >= len(items):
             self.finish_inline(cancel=True)
             return
-        s, e, _ = row.items[i]
+        s, e, _ = items[i]
         x = max(GUTTER, min(round(self._x(s)), self.width() - 48))
         w = min(self.width() - x, max(48, round(self._x(e)) - x))
         self._inline.setGeometry(x, self.rows.index(row) * row.ROW_H, w, row.ROW_H)
@@ -418,6 +426,12 @@ class TierBar(_TimelineWidget):
             if row.name == "phones":
                 continue
             y0, y1 = ri * _TierRow.ROW_H, ri * _TierRow.ROW_H + _TierRow.ROW_H - 1
+            if row.name == "words" and self.model is not None:
+                p.setPen(QPen(QColor(166, 227, 161, 165), 1, Qt.DashLine))
+                for _, t in edit.word_split_points(self.model):
+                    x = round(self._x(t))
+                    if GUTTER <= x < self.width():
+                        p.drawLine(x, y0 + 3, x, y1 - 2)
             for s, e, _m in row.items:
                 for t in (float(s), float(e)):
                     x = int(round(self._x(t)))
@@ -460,14 +474,43 @@ class TierBar(_TimelineWidget):
         self.update()
 
     def _split_word(self, row, i, t, left):
-        if edit.word_split_point(self.model, i, t) is None:
+        if not edit.split_word(self.model, i, t, left=left):
             self.sig_status.emit("词内没有可用的音素分界，请先切分音素")
             return
-        side = "左" if left else "右"
-        name, ok = QInputDialog.getText(self, f"切分词 {row.items[i][2]}", f"切分点{side}侧的新词名：")
-        if ok and edit.split_word(self.model, i, t, name, left=left):
+        self.sig_changed.emit()
+        self._start_inline(row, i if left else i + 1)
+
+    def _item_menu(self, event, row, i):
+        self._select_item(row, i)
+        menu = QMenu(self)
+        t = self._t(event.position().x())
+        start, end, mark = row.items[i]
+        pauses = {}
+        if row.name == "phones" and mark in ("SP", "AP"):
+            other = "AP" if mark == "SP" else "SP"
+            pauses[menu.addAction(other)] = (other,)
+            for left, right in (("SP", "AP"), ("AP", "SP")):
+                action = menu.addAction(f"{left} | {right}")
+                action.setEnabled(start + edit.MIN_PHONE_DUR <= t <= end - edit.MIN_PHONE_DUR)
+                pauses[action] = (left, right)
+            menu.addSeparator()
+        delete = menu.addAction("删除")
+        if row.name == "words":
+            delete.setEnabled(len(self.model.words) > 1)
+        chosen = menu.exec(event.globalPosition().toPoint())
+        menu.deleteLater()
+        if chosen in pauses:
+            if edit.edit_pause(self.model, i, *pauses[chosen], position=t):
+                self.sig_changed.emit()
+            else:
+                self.sig_status.emit("无法在此处切分，请检查音素和音符组的边界")
+        elif chosen == delete and row.name == "words":
+            if edit.remove_tier_item(self.model, "words", i):
+                self.sig_changed.emit()
+                self._select_item(row, min(i, len(self.model.words) - 1))
+        elif chosen == delete and edit.remove_phone(self.model, i):
+            self.state.sel_phone = min(i, len(self.model.phones) - 1)
             self.sig_changed.emit()
-            self._select_item(row, i if left else i + 1)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MiddleButton:      # 中键水平平移（与其它面板同步）
@@ -484,30 +527,15 @@ class TierBar(_TimelineWidget):
         i = self._item_at(row, pos.x())
         if event.button() == Qt.RightButton:
             if self.model is not None and row.name in ("words", "phones") and i >= 0:
-                self._select_item(row, i)
-                menu = QMenu(self)
-                delete = menu.addAction("删除")
-                if row.name == "words":
-                    delete.setEnabled(len(self.model.words) > 1)
-                chosen = menu.exec(event.globalPosition().toPoint())
-                menu.deleteLater()
-                if chosen != delete:
-                    return
-                if row.name == "words":
-                    if edit.remove_tier_item(self.model, "words", i):
-                        self.sig_changed.emit()
-                        self._select_item(row, min(i, len(self.model.words) - 1))
-                elif edit.remove_phone(self.model, i):
-                    self.state.sel_phone = min(i, len(self.model.phones) - 1)
-                    self.sig_changed.emit()
+                self._item_menu(event, row, i)
             return
         if row.name == "phones" and self._try_split_phone(event, self._t(pos.x())):
             return
         mods = event.modifiers()
-        if (self.model and row.name == "words" and i >= 0
+        if (self.model and row.name == "words" and (i >= 0 or not self.model.words)
                 and mods in (Qt.ControlModifier, Qt.AltModifier)):
             self._click_pos = None
-            self._split_word(row, i, self._t(pos.x()), mods == Qt.ControlModifier)
+            self._split_word(row, max(0, i), self._t(pos.x()), mods == Qt.ControlModifier)
             return
         self._click_pos = pos
         # 靠近边界 → 起拖（拖动结束由 commit_snapshot 合并成一条撤销）
@@ -575,12 +603,8 @@ class TierBar(_TimelineWidget):
             tier = self._drag["tier"]
             label = {"words": "移动词边界", "texts": "移动短语边界", "phones": "移动音素边界",
                      "ph_num": "调整 ph_num 分组"}[tier]
-            changed = self.model.commit_snapshot(label, self._drag["before"])
-            self._drag = None
+            changed = self._finish_drag(label)
             self.update()
-            self.sig_viewport.emit()
-            if changed:
-                self.sig_changed.emit()
             self._update_boundary_cursor(event.position())
         self._finish_click(event, changed)
 
@@ -721,12 +745,10 @@ def _resample_crisp(a: np.ndarray, n_out: int, axis: int) -> np.ndarray:
 # ======================================================================
 class TimeCanvas(_TimelineWidget):
     show_notes = False
-    sig_edit_phone = Signal(int)
     sig_play_toggle = Signal()
     sig_play_phoneme = Signal(float, float)   # 右键播放所点音素（start, end）
     sig_status = Signal(str)
     sig_selection = Signal()
-    sig_viewport = Signal()          # 视窗（t0/span/KEY_H）变化 → 主窗口同步刷新所有面板
     sig_cursor = Signal(float)       # 鼠标所在时间变化 → 主窗口广播，竖直虚线跨面板同步
 
     def __init__(self, state: ViewState, parent=None):
@@ -738,6 +760,9 @@ class TimeCanvas(_TimelineWidget):
         self._samples: np.ndarray | None = None   # 当前句采样（波形面板 + 音符波形层共用）
         self._sr = 44100
         self._peak = 1.0
+        self.spec: SpecData | None = None
+        self._gain_angle = 0
+        self._reset_btn: QToolButton | None = None
         self.search_items = ()                 # 音素搜索项（空 = 不筛选）
         self.search_color = QColor("#ff7ab6")  # 搜索高亮底色（设置→配色页可改）
         self.setMouseTracking(True)
@@ -864,12 +889,13 @@ class TimeCanvas(_TimelineWidget):
         self._sr = sr
         self._peak = (float(max(1e-6, np.max(np.abs(samples))))
                       if samples is not None and len(samples) else 1.0)
+        self._set_display_gain(0)
         self.update()
 
     # ---- 波形绘制（**独立波形面板与钢琴卷帘的波形段共用这一套**）----
     # 波形包络配色：**独立波形面板是蓝色**（这里默认），**钢琴卷帘侧改成浅灰白色**
     # （见 SpectroRollView 的覆盖）。两处共用同一套绘制算法与同一套时间映射，
-    # 只有配色 + 可用竖直高度不同 —— 波形面板蓝、钢琴窗灰白。
+    # 配色、可用竖直高度与显示增益由各面板独立控制。
     # 颜色可在设置→「配色」页自定义（或选配色方案），默认值统一取自 core.project.DEFAULT_COLORS。
     # 只填充、**不再画高亮描边**（描边会在放大后盖住波形细节，看不清）。
     WAVE_RGB_DEFAULT = _rgb_of(DEFAULT_COLORS["wave_panel_color"])   # 波形面板：蓝色
@@ -891,7 +917,7 @@ class TimeCanvas(_TimelineWidget):
         """在 rect 内画波形包络 —— 独立波形面板（蓝）与钢琴卷帘波形段（浅灰白）共用。
 
         配色由 `WAVE_RGBA` 决定（钢琴卷帘侧覆盖成灰白），**只填充不描边**，
-        **算法与时间映射两侧完全同一套**，所以形状/位置/大小/横向对齐不会两样。
+        两侧共用时间映射，纵向缩放不影响横向对齐。
 
         **映射铁律**：逐屏幕像素列用全局 `x_to_t` 反推该列的时间区间，放大档用全局
         `t_to_x` 逐点定位。**严禁**再用 `(t-t0)/(t1-t0)*rect.width()` 那种"拿 rect 宽度
@@ -905,7 +931,7 @@ class TimeCanvas(_TimelineWidget):
         sr = float(self._sr)
         n = len(smp)
         mid = rect.center().y()
-        amp = rect.height() * 0.47 / self._peak
+        amp = rect.height() * 0.47 / self._peak * self._display_gain
         xa = max(GUTTER, int(math.floor(rect.left())))    # 只画到画布内（别画进左边键盘区）
         xb = min(self.width(), int(math.ceil(rect.right())))
         pwn = xb - xa
@@ -1097,6 +1123,27 @@ class TimeCanvas(_TimelineWidget):
                 p.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, text)
             p.restore()
 
+    @property
+    def _display_gain(self) -> float:
+        # 保留原始滚轮角度，四格翻倍，反向滚回零时精确还原。
+        return 2 ** (self._gain_angle / (4 * 120))
+
+    def _set_display_gain(self, angle: int):
+        angle = max(-12 * 120, min(12 * 120, angle))
+        if angle == self._gain_angle:
+            return
+        self._gain_angle = angle
+        if self._reset_btn is None:
+            self._reset_btn = QToolButton(self)
+            self._reset_btn.setText("还原")
+            self._reset_btn.setAccessibleName("还原频谱亮度" if self.spec is not None else "还原波形大小")
+            self._reset_btn.clicked.connect(lambda: self._set_display_gain(0))
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 8, 8)
+            layout.addWidget(self._reset_btn, 0, Qt.AlignBottom | Qt.AlignRight)
+        self._reset_btn.setVisible(angle != 0)
+        self.update()
+
     # ---- 缩放/滚动（视窗变化 → 同步刷新所有面板，避免"各缩各的"割裂感） ----
     def wheelEvent(self, event):
         """操作映射（三面板语义一致）：
@@ -1104,8 +1151,8 @@ class TimeCanvas(_TimelineWidget):
           滚轮             —— 水平滚动（时间轴）
           Shift+滚轮       —— 钢琴窗上下滚动音高，其余面板仍水平滚动
           Ctrl+滚轮        —— 时间轴缩放（以鼠标 x 为锚点）
-          Alt+滚轮         —— 音高行高缩放（仅钢琴卷帘窗有纵向轴）
-          Ctrl+Shift+滚轮  —— 同上（兼容别名）
+          Alt+滚轮         —— 调整波形大小、频谱亮度或钢琴卷帘行高
+          Ctrl+Shift+滚轮  —— 钢琴卷帘行高缩放（兼容别名）
         """
         ad = event.angleDelta()
         delta = ad.y() or ad.x()      # 兼容把滚轮上报成水平滚动的驱动（否则手势看似无效）
@@ -1115,6 +1162,11 @@ class TimeCanvas(_TimelineWidget):
                 self.on_row_height_wheel(delta, event.position())
             else:
                 self._on_ctrl_wheel(delta, event.position())
+        elif mods == Qt.AltModifier and not self.show_notes:
+            if self.spec is not None or (self._samples is not None and len(self._samples)):
+                self._set_display_gain(self._gain_angle + delta)
+            event.accept()
+            return
         elif mods & Qt.AltModifier:
             self.on_row_height_wheel(delta, event.position())
         elif mods & Qt.ShiftModifier and self.show_notes:
@@ -1167,11 +1219,7 @@ class TimeCanvas(_TimelineWidget):
         if self._drag is not None:
             label = {"pitch": "修改音高", "edge": "移动音符边界",
                      "boundary": "移动音素边界"}[self._drag["kind"]]
-            changed = self.model.commit_snapshot(label, self._drag["before"])
-            self._drag = None
-            self.sig_viewport.emit()
-            if changed:
-                self.sig_changed.emit()
+            changed = self._finish_drag(label)
         self._finish_click(event, changed)
         self.setCursor(self._hover_cursor(event.position()))
         self.update()
@@ -1604,7 +1652,6 @@ class SpectroRollView(TimeCanvas):
         # 文字压住，看不清（既然影响看 PIT，就直接关掉）。同一标签始终写在
         # 词首音符的**块外上方**（见 `_draw_notes`），所以关掉块内文字不丢信息。
         self.show_note_label_inner = False
-        self.spec: SpecData | None = None
         self.cmap_name = DEFAULT_CMAP   # soft：默认配色
         self.opacity = 1.0           # 频谱（mel 底图）透明度：固定全不透明（拉杆已移除）
         self.note_opacity = 1.0      # 音符 / F0 透明度：固定全不透明（拉杆已移除）
@@ -1704,6 +1751,7 @@ class SpectroRollView(TimeCanvas):
 
     def set_spec(self, spec: SpecData | None):
         self.spec = spec
+        self._set_display_gain(0)
         self._img = None
         self._img_key = None
         self.update()
@@ -1811,7 +1859,7 @@ class SpectroRollView(TimeCanvas):
         iw = max(2, int(round(cw * dpr)))
         ih = max(2, int(round(plot_h * dpr)))
         key = (round(self.state.t0, 6), round(self.state.span, 6), cw, plot_h,
-               self.cmap_name, dpr)
+               self.cmap_name, dpr, self._gain_angle)
         if self._img is not None and self._img_key == key:
             return
         self._img_key = key
@@ -1824,6 +1872,8 @@ class SpectroRollView(TimeCanvas):
             return
         band = _resample_crisp(block, iw, axis=1)     # 时间：缩小=抽点、放大=插值
         band = _resample_crisp(band, ih, axis=0)      # 频率：mel 行位图拉伸
+        if self._gain_angle:
+            band *= self._display_gain  # 保持强度下限不变，缩放映射到调色板的 dB 范围
         band = np.clip(band + 0.5, 0, 255).astype(np.uint8)
         # band: 行=频率（行 0 为低频）、列=时间（col 0 = t0）
         # 只翻频率行序 → 低频落在图像底部；时间列必须保持原序（否则左右镜像）
@@ -2047,8 +2097,7 @@ class SpectroRollView(TimeCanvas):
     def _draw_wave_segments(self, p: QPainter, notes) -> list[tuple]:
         """「波形预览」：按「组」画**完整的**波形包络（不是每音符各截一段）。
 
-        与独立波形面板**共用同一套绘制**（`_draw_wave_envelope`），所以形状、振幅比例、
-        配色跟上面那个波形面板一模一样：
+        与独立波形面板共用 `_draw_wave_envelope`，保持按文件峰值归一化。
           - 波形是**整条振幅包络**，安静处收成一根细线、响处涨满整条带子；
           - 带子挂在**整段最低音那一行的下方**、与音符留出空隙（波形并不贴 MIDI 音符）；
           - 带高固定像素（`WAVE_H`，设置面板可改），纵向不随行高/缩放变；
