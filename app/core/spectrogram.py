@@ -97,6 +97,12 @@ def _mel_to_hz(m: np.ndarray | float) -> np.ndarray | float:
     return 700.0 * (10.0 ** (np.asarray(m, dtype=np.float64) / 2595.0) - 1.0)
 
 
+def _mel_rows(eff_freq: float, mel_res: float) -> list[int]:
+    max_mel = int(_hz_to_mel(eff_freq))
+    step = int(mel_res)
+    return list(range(0, max(1, max_mel // step) * step + 1, step)) + [max_mel]
+
+
 def pick_n_fft(sr: int) -> int:
     """按采样率自适应选 FFT 长度，使 Blackman-Harris 主瓣（≈8 bin）不宽于 ~110 Hz。
 
@@ -155,14 +161,18 @@ def _window(name: str, size: int) -> np.ndarray:
     return sum(c * np.cos(k * phase) for k, c in enumerate(coefficients[name]))
 
 
+def _stft_frames(y: np.ndarray, size: int, hop: int, pad_mode: str = "constant") -> np.ndarray:
+    if hop <= 0 or not np.isfinite(y).all():
+        raise ValueError("帧移必须为正，音频采样必须为有限值")
+    padded = np.pad(y, size // 2, mode=pad_mode)
+    return np.lib.stride_tricks.sliding_window_view(padded, size)[::hop]
+
+
 def magnitude_spectrum(y: np.ndarray, window: np.ndarray, hop: int,
                        pad_mode: str = "constant") -> np.ndarray:
     """居中 STFT 幅度谱，分块限制长录音的临时内存。"""
-    if hop <= 0 or not np.isfinite(y).all():
-        raise ValueError("帧移必须为正，音频采样必须为有限值")
     size = len(window)
-    padded = np.pad(y, size // 2, mode=pad_mode)
-    frames = np.lib.stride_tricks.sliding_window_view(padded, size)[::hop]
+    frames = _stft_frames(y, size, hop, pad_mode)
     mag = np.empty((len(frames), size // 2 + 1), dtype=y.dtype)
     for i in range(0, len(frames), 128):
         spectrum = np.fft.rfft(frames[i:i + 128] * window)
@@ -199,17 +209,15 @@ def spec_from_audio(y: np.ndarray, sr: int, *, n_fft: int = N_FFT, hop: int = HO
         return SpecData(np.zeros((1, 1), dtype=np.uint8), fps=fps, sr=sr,
                         hop=hop, n_rows=1, fmax=max_freq)
     wname = window if window in WINDOWS else WINDOW
-    mag = magnitude_spectrum(y, _window(wname, n_fft), hop)
-    db = 20.0 * np.log10(np.maximum(mag, 1e-12) / n_fft)              # 20log10(|X|/windowSize)
+    win = _window(wname, n_fft)
+    frames = _stft_frames(y, n_fft, hop)
 
     # sr>44100 的音频常规做法是重采样到 44100 再算；这里直接把显示上限 clamp 到 Nyquist
     eff_freq = float(min(max_freq, sr / 2.0))
     # 频率截断（把截断后的数组当作铺满 0~Nyquist 来映射 bin）
-    n_bins_full = mag.shape[0]
+    n_bins_full = n_fft // 2 + 1
     max_y_len = max(2, min(n_bins_full, int(n_bins_full * eff_freq * 2.0 / sr)))
-    max_mel = int(_hz_to_mel(eff_freq))
-    mels = list(range(0, max(1, max_mel // int(mel_res)) * int(mel_res) + 1,
-                      int(mel_res))) + [max_mel]
+    mels = _mel_rows(eff_freq, mel_res)
     # 频率轴：行数固定（由 mel_res 决定竖直密度），频率分布按 scale 换
     sc = scale if scale in SCALES else "mel"
     n_rows = len(mels)
@@ -224,15 +232,24 @@ def spec_from_audio(y: np.ndarray, sr: int, *, n_fft: int = N_FFT, hop: int = HO
     i0 = np.floor(bin_pos).astype(np.int64)
     i1 = i0 + 1
     frac = (bin_pos - i0).astype(np.float32)[:, None]
-    valid0 = (i0 >= 0) & (i0 <= nb)
-    valid1 = (i1 >= 0) & (i1 <= nb)
-    i0c = np.clip(i0, 0, max(nb, 0))
-    i1c = np.clip(i1, 0, max(nb, 0))
-    v0 = np.where(valid0[:, None], db[i0c], -db_max)                  # 越界取 0（黑）
-    v1 = np.where(valid1[:, None], db[i1c], -db_max)
-    dbm = v0 * (1.0 - frac) + v1 * frac                               # 频率方向线性插值
+    inv_frac = 1.0 - frac
+    outside0 = (i0 < 0) | (i0 > nb)
+    outside1 = (i1 < 0) | (i1 > nb)
+    i0c = np.clip(i0, 0, nb)
+    i1c = np.clip(i1, 0, nb)
 
-    norm = np.clip((dbm - db_min) / (db_max - db_min), 0.0, 1.0)
-    data = (norm * 255.0 + 0.5).astype(np.uint8)
+    # 每块直接写入显示像素，避免同时保存整句的浮点幅度、分贝和插值矩阵。
+    data = np.empty((n_rows, len(frames)), dtype=np.uint8)
+    block_size = 16
+    for start in range(0, len(frames), block_size):
+        block = frames[start:start + block_size]
+        mag = np.abs(np.fft.rfft(block * win)[:, :max_y_len])
+        db = 20.0 * np.log10(np.maximum(mag, 1e-12) / n_fft)
+        v0, v1 = db[:, i0c].T, db[:, i1c].T
+        v0[outside0] = -db_max
+        v1[outside1] = -db_max
+        dbm = v0 * inv_frac + v1 * frac
+        norm = np.clip((dbm - db_min) / (db_max - db_min), 0.0, 1.0)
+        data[:, start:start + len(block)] = norm * 255.0 + 0.5
     return SpecData(data, fps=fps, sr=sr, hop=hop, n_rows=int(data.shape[0]),
                     fmax=float(max_freq), n_fft=int(n_fft), window=wname, scale=sc)

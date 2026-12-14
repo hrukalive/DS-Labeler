@@ -11,7 +11,8 @@
   └── .dsl/                 # DS-Labeler 工作数据
       ├── <句名>.json       # 每句编辑数据（音素/音符）
       ├── f0/<句名>.npz     # F0 缓存（RMVPE 结果）
-      └── curve/<句名>.npz  # 口型缓存（R3MOE 结果）
+      ├── curve/<句名>.npz  # 口型缓存（R3MOE 结果）
+      └── spectrum/<句名>.npz  # 频谱缓存
 
 二、翻新工程（旧数据集）：只读原始 CSV 和音频，工程随源数据目录移动。
   transcriptions.csv 所在目录/refurbish/
@@ -19,7 +20,8 @@
   └── cache/<工程名>/
       ├── <句名>.json            # 每句编辑数据（人工改过的才落盘）
       ├── f0/<句名>.npz          # F0 缓存（RMVPE 结果）
-      └── curve/<句名>.npz       # 口型缓存（R3MOE 结果）
+      ├── curve/<句名>.npz       # 口型缓存（R3MOE 结果）
+      └── spectrum/<句名>.npz    # 频谱缓存
   音符默认取 csv 的 note_seq/note_dur/note_slur，手动重跑 GAME 可更新当前句。
 
 两类工程的类型由**目录结构**判定（`detect_kind`）：
@@ -453,6 +455,10 @@ class Project:
     def curve_dir(self) -> pathlib.Path:
         """口型（R3MOE）缓存目录。"""
         return self.work_dir / CURVE_DIR
+
+    @property
+    def spectrum_dir(self) -> pathlib.Path:
+        return self.work_dir / "spectrum"
 
     def wav_file(self, name: str) -> pathlib.Path:
         return self.wav_dir / f"{name}.wav"
