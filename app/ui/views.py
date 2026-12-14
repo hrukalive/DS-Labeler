@@ -578,7 +578,10 @@ class TierBar(_TimelineWidget):
                 if drag["tier"] == "texts":
                     raw = self._snap_texts(raw)
                 applied = edit.mut_move_tier_time(self.model, drag["tier"], old, raw)
-            drag["cur_t"] = old if applied is None else applied
+            current = old if applied is None else applied
+            if current == drag["cur_t"]:  # 同一吸附点内移动，无需再次刷新所有面板。
+                return
+            drag["cur_t"] = current
             if drag["cur_t"] != drag["start_t"]:
                 self._click_pos = None
             self.update()
@@ -758,6 +761,7 @@ class TimeCanvas(_TimelineWidget):
         self._pan_anchor = None
         self._phone_font = QFont("Microsoft YaHei", 8)
         self._samples: np.ndarray | None = None   # 当前句采样（波形面板 + 音符波形层共用）
+        self._wave_paths: dict[int, tuple[tuple, QPainterPath]] = {}
         self._sr = 44100
         self._peak = 1.0
         self.spec: SpecData | None = None
@@ -886,6 +890,7 @@ class TimeCanvas(_TimelineWidget):
     def set_audio(self, samples: np.ndarray | None, sr: int):
         """挂上当前句音频（波形面板 + 钢琴卷帘的「音符波形」层共用同一份采样）。"""
         self._samples = samples
+        self._wave_paths.clear()
         self._sr = sr
         self._peak = (float(max(1e-6, np.max(np.abs(samples))))
                       if samples is not None and len(samples) else 1.0)
@@ -913,7 +918,7 @@ class TimeCanvas(_TimelineWidget):
         self.WAVE_RGBA = (r, g, b, self.WAVE_ALPHA)
         self.update()
 
-    def _draw_wave_envelope(self, p: QPainter, rect: QRectF, fade_px: float = 0.0):
+    def _draw_wave_envelope(self, p: QPainter, rect: QRectF, fade_px: float = 0.0, slot: int = 0):
         """在 rect 内画波形包络 —— 独立波形面板（蓝）与钢琴卷帘波形段（浅灰白）共用。
 
         配色由 `WAVE_RGBA` 决定（钢琴卷帘侧覆盖成灰白），**只填充不描边**，
@@ -955,25 +960,13 @@ class TimeCanvas(_TimelineWidget):
         else:
             brush, line_pen = QBrush(fill), QPen(fill, 1)
         if self.sec_per_px() * sr >= 1.0:
-            # 缩小档：每个屏幕像素列取该列时间区间内采样的 min/max，连成包络多边形
+            # 每个可见波形段只留一份几何，拖边界时复用未变的段。配色和淡入淡出仍实时绘制。
             ta, tb = self.x_to_t(xa), self.x_to_t(xb)
-            idx = np.clip(np.round(np.linspace(ta, tb, pwn + 1) * sr).astype(np.int64), 0, n)
-            lo = idx[:-1]
-            hi = np.maximum(idx[1:], lo + 1)
-            ys_t, ys_b = np.empty(pwn), np.empty(pwn)
-            for k in range(pwn):
-                a = smp[lo[k]:hi[k]]
-                ys_t[k] = mid - (float(a.max()) if len(a) else 0.0) * amp
-                ys_b[k] = mid - (float(a.min()) if len(a) else 0.0) * amp
-            xs = np.arange(xa, xb, dtype=np.float64)
-            # 必须用 WindingFill：包络多边形在安静段上/下两条边重合成一条零线（退化成零面积），
-            # 默认的 OddEven 规则会让「安静段 + 某处一个尖峰」这种形状的尖峰 lobe 被判为
-            # 偶数次穿越 → **不填充**（靠描边能遮掉这个 bug）。Winding 规则下正常填充。
-            path = QPainterPath()
-            path.setFillRule(Qt.WindingFill)
-            path.addPolygon(QPolygonF(
-                [QPointF(float(x), float(y)) for x, y in zip(xs, ys_t)]
-                + [QPointF(float(x), float(y)) for x, y in zip(xs[::-1], ys_b[::-1])]))
+            key = (xa, xb, ta, tb, mid, amp)
+            cached, path = self._wave_paths.get(slot, (None, None))
+            if cached != key:
+                path = self._wave_path(xa, xb, ta, tb, mid, amp)
+                self._wave_paths[slot] = key, path
             p.setPen(Qt.NoPen)                        # 只填充，不描边（描边会糊住波形细节）
             p.fillPath(path, brush)
         else:
@@ -989,6 +982,27 @@ class TimeCanvas(_TimelineWidget):
                     QPointF(float(self.t_to_x(i / sr)), float(mid - float(smp[i]) * amp))
                     for i in range(i0, i1)]))
         p.restore()
+
+    def _wave_path(self, xa, xb, ta, tb, mid, amp):
+        # 缩小档：每个屏幕像素列取该列时间区间内采样的 min/max，连成包络多边形。
+        smp = self._samples
+        pwn = xb - xa
+        idx = np.clip(np.round(np.linspace(ta, tb, pwn + 1) * self._sr).astype(np.int64), 0, len(smp))
+        lo = idx[:-1]
+        hi = np.maximum(idx[1:], lo + 1)
+        ys_t, ys_b = np.empty(pwn), np.empty(pwn)
+        for k in range(pwn):
+            a = smp[lo[k]:hi[k]]
+            ys_t[k] = mid - (float(a.max()) if len(a) else 0.0) * amp
+            ys_b[k] = mid - (float(a.min()) if len(a) else 0.0) * amp
+        xs = np.arange(xa, xb, dtype=np.float64)
+        # 包络在安静段退化为零线，WindingFill 保证孤立尖峰仍能正常填充。
+        path = QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        path.addPolygon(QPolygonF(
+            [QPointF(float(x), float(y)) for x, y in zip(xs, ys_t)]
+            + [QPointF(float(x), float(y)) for x, y in zip(xs[::-1], ys_b[::-1])]))
+        return path
 
     # ---- 平移（中键 / 平移工具；三面板同一方向：内容跟手） ----
     def _start_pan(self, x: float, y: float = 0.0):
@@ -1659,6 +1673,8 @@ class SpectroRollView(TimeCanvas):
         self._img_key = None
         self._f0: np.ndarray | None = None
         self._f0_hop = 0.01
+        self._f0_key = None
+        self._f0_lines = []
         self._center_midi = 60.0
         self._pitch_scroll = QVariantAnimation(self)
         self._pitch_scroll.setDuration(150)
@@ -1759,6 +1775,8 @@ class SpectroRollView(TimeCanvas):
     def set_f0(self, f0: np.ndarray | None, hop: float = 0.01):
         self._f0 = f0
         self._f0_hop = hop
+        self._f0_key = None
+        self._f0_lines.clear()
         self.update()
 
     def set_cmap(self, name: str):
@@ -2117,7 +2135,7 @@ class SpectroRollView(TimeCanvas):
             bands.append((xa, xb, top, h, t0, t1))
             if not self.show_wave:
                 continue
-            self._draw_wave_envelope(p, QRectF(xa, top, xb - xa, h), self.WAVE_FADE_PX)
+            self._draw_wave_envelope(p, QRectF(xa, top, xb - xa, h), self.WAVE_FADE_PX, len(bands))
         return bands
 
     def _draw_phone_times(self, p: QPainter, bands: list[tuple]):
@@ -2170,34 +2188,33 @@ class SpectroRollView(TimeCanvas):
         p.drawLine(GUTTER, 0, GUTTER, self.height())
 
     def _draw_f0(self, p: QPainter):
-        f0 = self._f0
-        if f0 is None or len(f0) == 0:
+        if self._f0 is None or len(self._f0) == 0:
             return
+        key = (self.state.t0, self.state.span, self.width(), self.height(), self._center_midi, self.KEY_H)
+        if self._f0_key != key:
+            self._f0_lines = list(self._build_f0_lines())
+            self._f0_key = key
+        p.setPen(QPen(self._pit_color, self._pit_w))
+        for line in self._f0_lines:
+            p.drawPolyline(line)
+
+    def _build_f0_lines(self):
+        f0 = self._f0
         hop = self._f0_hop
         i0 = max(0, int(self.state.t0 / hop))
         i1 = min(len(f0), int((self.state.t0 + self.state.span) / hop) + 1)
-        if i1 <= i0:
-            return
-        pts: list[QPointF | None] = []
+        run = []
         for i in range(i0, i1):
             f = float(f0[i])
             if f <= 0 or not math.isfinite(f):
-                pts.append(None)
+                if len(run) > 1:
+                    yield QPolygonF(run)
+                run = []
                 continue
             midi = 69.0 + 12.0 * math.log2(f / 440.0)
-            pts.append(QPointF(self.t_to_x(i * hop), self.midi_to_y(midi)))
-        # PIT 线：细一号少占视觉空间，好让波形 / 音素边界看得更清；
-        # 粗细由设置面板的「PIT 音高线粗细」拉杆控制（1.0=最细 / 2.0=最粗），
-        # 颜色由设置→「配色」页自定义（默认 #ffcd5a）
-        p.setPen(QPen(self._pit_color, self._pit_w))
-        run: list[QPointF] = []
-        for pt in pts + [None]:
-            if pt is None:
-                if len(run) > 1:
-                    p.drawPolyline(QPolygonF(run))
-                run = []
-            else:
-                run.append(pt)
+            run.append(QPointF(self.t_to_x(i * hop), self.midi_to_y(midi)))
+        if len(run) > 1:
+            yield QPolygonF(run)
 
     def _draw_keys(self, p: QPainter, top: float, bottom: float):
         p.fillRect(0, 0, GUTTER, self.height(), QColor("#171a20"))

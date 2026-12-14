@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-后台推理线程：逐句生成 F0（RMVPE）+ GAME 音符，结果落盘并回传主线程。
+后台加载、频谱缓存和推理线程。逐句生成 F0（RMVPE）+ GAME 音符，结果落盘并回传主线程。
 
 - 队列式：可随时 enqueue（支持插队，优先处理当前选中的句子）
 - 标准工程：`<根>/.dsl/<句名>.json`（音素 + 音符）、`<根>/.dsl/f0/<句名>.npz`（F0）
@@ -19,19 +19,21 @@ import numpy as np
 import soundfile as sf
 from PySide6.QtCore import QThread, Signal
 
-from core.curve import FPS as CURVE_FPS, MouthCurveExtractor, save_curve
-from core.edit import word_phone_counts
+from core.curve import FPS as CURVE_FPS, MouthCurveExtractor, load_curve, save_curve
+from core.edit import (EditModel, seed_csv_groups, sync_word_marks, word_phone_counts,
+                       word_phone_groups)
 from core.paths import GAME_MODEL_DIR, MOUTH_MODEL, RMVPE_MODEL
-from core.recording import cache_matches, file_version
+from core.recording import cache_matches, file_version, read_spectrum_cache, save_spectrum_cache
 from core.sentence import SentenceData
+from core.spectrogram import spec_from_audio
 from core.storage import WRITE_LOCK, DamagedFile
 from core.textgrid_io import parse_textgrid, tier_items
-from engine.f0 import F0Extractor, save_f0
+from engine.f0 import F0Extractor, load_f0, save_f0
 from engine.game import GameNoteAligner
 from engine.onnx_util import last_provider
 
 
-def _read_work(project, name):
+def read_work(project, name):
     try:
         return SentenceData.load(project.sentence_work_file(name), name)
     except FileNotFoundError:
@@ -45,7 +47,7 @@ def inference_ready(project, name: str) -> bool:
     if project.is_refurbish:
         return True
     try:
-        sd = _read_work(project, name)
+        sd = read_work(project, name)
     except DamagedFile:
         return False
     return sd is not None and (bool(sd.notes) or sd.game_required)
@@ -71,6 +73,119 @@ class Recording:
     def verify(self):
         if not self.current():
             raise OSError(f"录音已替换或不可用，未采用推理结果：{self.path}")
+
+
+def sentence_data(project, name, classifier, data):
+    """切句与批量导出共用一套数据，旧工作文件只补齐缺失的层。"""
+    if project.is_refurbish:
+        if data is None or not data.ph_num or not data.words:
+            source = project.source_sentence(name)
+            if data is None:
+                data = source
+            elif source is not None:
+                seed_csv_groups(data, source)
+        if data is None:
+            raise ValueError(f"transcriptions.csv 中找不到 {name}")
+    elif data is None or not data.words or len(data.words_ref) != len(data.words):
+        tg = parse_textgrid(project.tg_dir / f"{name}.TextGrid", name)
+        phones = tier_items(tg.phones)
+        data = data or SentenceData(name, phones=phones)
+        data.words = data.words or tier_items(tg.words)
+        data.texts = data.texts or tier_items(tg.texts)
+        data.words_ref = [[phones[i][2] for i in g]
+                          for g in word_phone_groups(phones, data.words)]
+        sync_word_marks(EditModel(data))
+    if data.name != name:
+        raise ValueError(f"工作文件与句名不匹配：{name}")
+    if not data.ph_num:
+        data.ph_num = classifier.compute_ph_num(
+            [m for _, _, m in data.phones], word_phone_counts(data.phones, data.words))
+    return data
+
+
+def read_wav(path) -> tuple[np.ndarray, int]:
+    x, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    x = x.mean(axis=1) if x.shape[1] > 1 else x[:, 0]
+    return np.ascontiguousarray(x, dtype=np.float32), int(sr)
+
+
+def read_f0(project, name):
+    path = project.f0_dir / f"{name}.npz"
+    if cache_matches(path, project.wav_file(name)):
+        f0, _uv, hop = load_f0(path)
+        return f0, hop
+    return None, 0.01
+
+
+def read_curve(project, name):
+    path = project.curve_dir / f"{name}.npz"
+    if cache_matches(path, project.wav_file(name), kind="curve"):
+        return load_curve(path)
+    return None, CURVE_FPS
+
+
+class SentenceLoader(QThread):
+    """只读入选中句的数据，耗时的频谱计算独立排队。"""
+
+    def __init__(self, project, name, classifier, curve_visible):
+        super().__init__()
+        self.project, self.name = project, name
+        self.classifier, self.curve_visible = classifier, curve_visible
+        self.error = None
+        self.f0 = None, 0.01
+        self.curve = None, CURVE_FPS
+        self.warnings = []
+
+    def run(self):
+        p, name = self.project, self.name
+        try:
+            self.recording = recording = Recording(p, name)
+            self.data = sentence_data(p, name, self.classifier, read_work(p, name))
+            self.samples, self.sr = read_wav(recording.path)
+            try:
+                self.f0 = read_f0(p, name)
+            except Exception as e:
+                self.warnings.append(f"F0 缓存损坏 {name}: {e}")
+            if self.curve_visible:
+                try:
+                    self.curve = read_curve(p, name)
+                except Exception as e:
+                    self.warnings.append(f"口型缓存损坏 {name}: {e}")
+            recording.verify()
+        except Exception as e:
+            self.error = e
+
+
+class SpectrumWorker(QThread):
+    sig_ready = Signal(object)
+
+    def __init__(self, project, name, settings, *, recording=None, samples=None, sr=None):
+        super().__init__()
+        self.project, self.name = project, name
+        self.recording = recording
+        self.samples, self.sr = samples, sr
+        self.options = dict(hop=int(settings.spec_hop), window=settings.spec_window,
+                            max_freq=float(settings.spec_max_freq), mel_res=float(settings.spec_mel_res),
+                            scale=settings.spec_scale, db_min=float(settings.spec_db_min),
+                            db_max=float(settings.spec_db_max))
+        self.spec = self.error = None
+
+    def run(self):
+        try:
+            path = self.project.spectrum_dir / f"{self.name}.npz"
+            rec = self.recording or Recording(self.project, self.name)
+            if self.samples is None:  # 空闲时预先计算列表中的下一句
+                self.samples, self.sr = read_wav(rec.path)
+            self.spec = read_spectrum_cache(path, rec.version, self.sr, len(self.samples), self.options)
+            missing = self.spec is None
+            if missing:
+                self.spec = spec_from_audio(self.samples, self.sr, **self.options)
+            rec.verify()
+            self.sig_ready.emit(self)
+            if missing:
+                save_spectrum_cache(path, rec.version, self.spec, self.options)
+        except Exception as e:
+            self.error = e
 
 
 class _ProjectWorker(QThread):
@@ -256,7 +371,7 @@ class InferenceWorker(_ProjectWorker):
         work_path = proj.sentence_work_file(name)
         f0_path = proj.f0_dir / f"{name}.npz"
 
-        sd = _read_work(proj, name)
+        sd = read_work(proj, name)
         need_f0 = not cache_matches(f0_path, wav_path)
         if proj.is_refurbish:
             # 翻新：音符直接取自 csv（不做 GAME 推理），只需补 F0
@@ -295,7 +410,7 @@ class InferenceWorker(_ProjectWorker):
                 # 用同一把写锁检查内容并保存，粗粒度时间戳不能区分连续两次保存。
                 with WRITE_LOCK:
                     if self.project is proj and not self._stop:
-                        current = _read_work(proj, name)
+                        current = read_work(proj, name)
                         if current is not None and current.to_dict() != before:
                             return current
                         if current is None and before is not None:
@@ -313,13 +428,7 @@ class InferenceWorker(_ProjectWorker):
         context.verify()
         save_f0(f0_path, f0, uv, version=context.version)
 
-    def _read_wav(self, path) -> tuple[np.ndarray, int]:
-        x, sr = sf.read(str(path), dtype="float32", always_2d=True)
-        if x.shape[1] > 1:
-            x = x.mean(axis=1)
-        else:
-            x = x[:, 0]
-        return np.ascontiguousarray(x, dtype=np.float32), int(sr)
+    _read_wav = staticmethod(read_wav)
 
     def _ensure_models(self, game_only: bool = False) -> None:
         if not game_only and self._extractor is None:
@@ -409,9 +518,8 @@ class MouthCurveWorker(_ProjectWorker):
                  context: Recording | None = None) -> np.ndarray:
         context = context or Recording(self.project, name)
         path = context.project.curve_dir / f"{name}.npz"
-        x, sr = sf.read(str(context.path), dtype="float32", always_2d=True)
-        x = x.mean(axis=1) if x.shape[1] > 1 else x[:, 0]
-        curve = extractor.extract(np.ascontiguousarray(x, dtype=np.float32), int(sr))
+        x, sr = read_wav(context.path)
+        curve = extractor.extract(x, sr)
         context.verify()
         save_curve(path, curve, CURVE_FPS, version=context.version)
         return curve

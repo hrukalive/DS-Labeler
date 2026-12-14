@@ -83,11 +83,13 @@ def _self_test() -> None:
     from core.paths import GAME_MODEL_DIR, MOUTH_MODEL, RMVPE_MODEL
     from core.phonemes import PhonemeClassifier
     from core.project import KIND_REFURBISH, Project, find_refurbish_project
+    from core.recording import read_spectrum_cache
     from core.sentence import SentenceData
     from core.spectrogram import spec_from_audio
     from engine.f0 import F0Extractor
     from engine.game import GameNoteAligner
     from engine.onnx_util import last_provider
+    from ui.worker import SentenceLoader, SpectrumWorker
 
     sr = 22050
     tone = (0.2 * np.sin(2 * np.pi * 220 * np.arange(sr) / sr)).astype(np.float32)
@@ -116,6 +118,19 @@ def _self_test() -> None:
         project.save_sentence(data)
         project.excluded.add("tone")
         project.save_progress()
+        loader = SentenceLoader(project, "tone", project.make_classifier(), False)
+        loader.start()
+        loader.wait()
+        assert loader.error is None and loader.data.phones == data.phones
+        spectrum = SpectrumWorker(project, "tone", project.settings, recording=loader.recording,
+                                  samples=loader.samples, sr=loader.sr)
+        spectrum.start()
+        spectrum.wait()
+        assert spectrum.error is None
+        cached = read_spectrum_cache(project.spectrum_dir / "tone.npz", loader.recording.version,
+                                     loader.sr, len(loader.samples), spectrum.options)
+        assert cached is not None and np.array_equal(cached.data, spectrum.spec.data)
+        report += "Background sentence load and spectrum cache OK\n"
         moved = dataset.parent.rename(Path(tmp) / "moved")
         reopened = find_refurbish_project(moved)
         assert reopened.dataset_dir == moved / "raw" and "tone" in reopened.excluded

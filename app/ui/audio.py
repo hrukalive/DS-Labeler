@@ -5,12 +5,10 @@
 """
 from __future__ import annotations
 
-import pathlib
 import time
 
 import numpy as np
 import sounddevice as sd
-import soundfile as sf
 
 TONE_SR = 44100          # 试听音的合成采样率（固定；与播放音频的 sr 无关）
 TONE_GAIN = 0.45         # 峰值音量（留余量，避免叠在播放音频上时削波）
@@ -62,21 +60,12 @@ class AudioEngine:
         self._tone_scale = 1.0                    # 试听音量缩放（跟随当前音频的响度）
 
     # ---- 加载 ----------------------------------------------------------
-    def load(self, wav_path: pathlib.Path) -> None:
-        data, sr = sf.read(str(wav_path), dtype="float32", always_2d=True)
-        if data.shape[1] > 1:
-            data = data.mean(axis=1)
-        else:
-            data = data[:, 0]
+    def load(self, data: np.ndarray, sr: int) -> None:
+        """复用画布的单声道采样，播放时再打开音频设备。"""
+        self.stop()
         self._data = data
         self._sr = sr
-        self.stop()
         self._tone_scale = self._loudness_scale(data, sr)
-        try:
-            # 预热音频设备（WASAPI 流首次打开耗时，会造成首次播放明显卡顿）
-            sd.play(np.zeros(16, dtype="float32"), sr)
-        except Exception:
-            pass
 
     @property
     def loaded(self) -> bool:
