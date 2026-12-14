@@ -2,23 +2,28 @@
 
 面向 DiffSinger 数据集的标注工具：**TextGrid 音素层（texts / words / phones）+ 音高（MIDI 音符）**一体化标注。
 
-读入 `wav/` + `TextGrid/`，自动生成音符与 F0，人工修正音素边界、词 / 短语与音符，最后导出 `raw/wavs + transcriptions.csv`，或回写 TextGrid。
+读入 `wav/` + `TextGrid/` 或 `transcriptions.csv` + `wavs/`，修正歌词、音素边界和音符，可导出数据集、CSV、两层 TextGrid 或逐句 `.ds`。
 
 ## 功能
 
-- **自动推理**：RMVPE 提取 F0、GAME 生成音符、R3MOE 提取口型曲线（ONNX Runtime，Windows 默认走 DirectML GPU）
-- **句子列表**：质量分与五项诊断指标、表头排序、右键勾选列
+- **自动推理**：RMVPE 在 CPU 上提取 F0，GAME 生成音符（Windows 优先用 DirectML GPU），R3MOE 提取口型曲线
+- **句子列表**支持按质量分或五项诊断指标排序，右键表头可勾选列。列表下方的「上一个」「下一个」按当前排序和筛选结果切句。
 - **音素搜索**：多音素任一命中；`[z ai]` 按顺序连续匹配；命中时段在面板常亮
 - **精细编辑**：音素、words / texts、音符均可编辑；层间边界向上联动；切分音符自动对齐音高；全程撤销 / 重做
 - **两类工程**：标准 TextGrid 工程，与只有 `transcriptions.csv` + 音频的翻新工程
 
 ## 基础编辑操作
 
-- **播放**：`空格` 播放 / 停止；在频谱或钢琴卷帘右键可播放所点音素
-- **音素层**：双击或 `Ctrl+R` 重命名、`Ctrl+D` 复制、`Delete` 删除；拖动边界不会穿越相邻音素，齐平的音符端点跟随
-- **words / texts**：在层信息栏双击改名、拖动条目边界；选中条目后 `Ctrl+R` / `Ctrl+D` / `Delete`
-- **音符**：拖动改音高、拖两端改时间、双击切分（切分时自动对齐音高）
-- **视图**：滚轮上下、`Shift+滚轮` 水平、`Ctrl+滚轮` 缩放、`Alt+滚轮` 音高缩放；中键平移，`Z` 适配全曲
+- **播放**时单击时间区域会暂停并定位。双击波形、口型、频谱、钢琴窗空白处或 `ph_num` 行，从点击处播放到视窗右端。按 `空格` 从定位点播放或停止。右键单击频谱、口型或钢琴窗空白处可试听音素。
+- **层信息栏**从上到下是 `words`、`ph_num`、`phones`，标准工程最上方还有 `texts`。直接拖动音素边界，和它对齐的词及音符边界会跟随。
+- **连续改名**用鼠标双击词或音素原位输入，按 `Tab` 保存并转到下一项，`Shift+Tab` 回到上一项，`Enter` 确认，`Esc` 取消。选中条目后也可用 `Ctrl+R` 改名、`Ctrl+D` 复制、`Delete` 删除。
+- **音素标签**可在波形、口型、频谱和钢琴窗顶部单击，也可在钢琴窗音符下方的小波形上单击，直接打开 `phones` 行的输入框。右键单击 `words` 或 `phones` 行的条目可选「删除」。
+- **切分词或音素**时，`Ctrl+单击` 在切分点左侧添加新项，`Alt+单击` 加到右侧。切词和拖动词边界都吸附到音素分界。
+- **音符分组**中，每个 `ph_num` 块覆盖一个非连音音符及其后续连音。拖动边界新增一组，`Ctrl+拖动` 调整相邻两组。两种方式都可将一组拖到零，自动删组并把音素并入邻组。
+- **钢琴卷帘**中选中音符后按 `Tab` 或 `Shift+Tab` 切换到下一个或上一个音符，跳过休止符，播放头停在音符起点。双击音符切分，拖动音符改音高，拖动边界改时长。视窗按需平滑上下滚动，给当前音符上下各留两行。
+- **重跑 GAME** 在钢琴卷帘右下角。`ph_num` 改变后（包括增删音素引起的变化）及推理期间，钢琴卷帘锁定。重跑成功后恢复，失败可重试。
+- **导出 .ds** 可在「工程」菜单选择「导出当前句 .ds 文件…」另存本句，或选择「批量导出 .ds 文件…」为每句生成一个文件。
+- **视图**用滚轮左右滚动，`Shift+滚轮` 在钢琴卷帘上下滚动，在其他面板仍左右滚动。`Ctrl+滚轮` 缩放时间轴，`Alt+滚轮` 缩放音高，中键平移，`Z` 适配全曲。
 - **撤销 / 重做**：`Ctrl+Z` / `Ctrl+Y`
 
 ## 快速开始
@@ -32,10 +37,11 @@ pip install -r requirements.txt
 | 依赖 | 用途 |
 |---|---|
 | `PySide6-Essentials` | 界面（Qt6；只要 Essentials） |
+| `textgrid` | 读取 Praat TextGrid 标注 |
 | `numpy` / `scipy` | 数值计算、信号处理 |
 | `soundfile` / `sounddevice` | 音频读写与播放 |
 | `librosa` | STFT / mel 频谱 |
-| `onnxruntime-directml` | RMVPE / GAME 推理（Windows + DX12 显卡走 GPU）。纯 CPU 环境换成 `onnxruntime`，其余不变 |
+| `onnxruntime-directml` | RMVPE / GAME / R3MOE 推理。GAME 可在 Windows 上使用 DX12 显卡。纯 CPU 环境换成 `onnxruntime`，其余不变 |
 
 > `onnxruntime` 必须在任何 Qt 绑定**之前**导入，否则会因 VC 运行时冲突报「DLL 初始化例程失败」。入口 `app/main.py` 已内置守卫，请勿打乱导入顺序。
 
@@ -51,8 +57,11 @@ pip install -r requirements.txt
 | `GAME-1.0.3-medium-onnx/`（约 190 MB） | `engine/GAME-ONNX/` | [GAME release v1.0.3](https://github.com/openvpi/GAME/releases/tag/v1.0.3) |
 | `opec.onnx`（约 40 MB，可选） | `models/r3moe/opec.onnx` | [R3MOE](https://github.com/KakaruHayate/R3MOE)，需按上游 `export_onnx.py` 自行导出 |
 
+RMVPE 自动识别上表的 [RVC 导出](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI/blob/main/infer/rmvpe.py)（128 维 log-mel 输入），也支持直接输入 `waveform` 和 `threshold`、输出 `f0` 和 `uv` 的版本。
+
 `GAME-1.0.3-medium-onnx/` 下应有 `encoder.onnx`、`segmenter.onnx`、`estimator.onnx`、`dur2bd.onnx`、`bd2dur.onnx`、`config.json`。
-缺失模型时软件仍可启动，只是自动生成音符 / F0 相关功能不可用；口型权重缺失只影响口型面板。
+也可将这些文件直接放入 `engine/GAME-ONNX/`。
+缺少 GAME 时仍能显示 RMVPE 提取的 F0。口型权重缺失只影响口型面板。
 
 ## 目录结构
 
@@ -82,7 +91,7 @@ DS-Labeler/
 │   │   ├── views.py        #     波形 / 频谱 / 钢琴卷帘 / 口型四视图 + 交互
 │   │   ├── settings_dialog.py #  统一设置面板（语言 / 频谱 / 波形 / 面板 / 配色）
 │   │   ├── worker.py       #     后台推理线程（RMVPE + GAME + 口型）
-│   │   └── audio.py        #     音频播放（播放当前视窗）
+│   │   └── audio.py        #     音频播放（从定位点播放、音素试听、琴键试听）
 │   └── engine/
 │       ├── onnx_util.py    #     ONNX 会话（DirectML 优先 / CPU 回退）
 │       ├── f0.py           #     RMVPE F0 提取 + F0 缓存
@@ -102,7 +111,7 @@ DS-Labeler/
 | 标准工程 | `wav/` + `TextGrid/` | `<数据目录>/project.json` |
 | 翻新工程 | `transcriptions.csv` + `wavs/` | `<软件根>/refurbish/<名>.refurbish.json` |
 
-翻新工程只读取数据目录，**绝不写入**。
+翻新工程的工作副本和缓存保存在软件目录。只有手动导出并选择目标位置时才会在那里写文件。
 
 ## 文档
 
