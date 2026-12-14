@@ -13,11 +13,11 @@ words 层名的自动更新基线 `words_ref` 也随句落盘（见 core.edit.sy
 """
 from __future__ import annotations
 
-import json
 import pathlib
 from dataclasses import dataclass, field
 
 from core.notes import Note
+from core.storage import read_json, write_json
 
 FORMAT_VERSION = 3      # v3 保存音符组各自覆盖的音素数，旧版从源数据补齐
 
@@ -62,16 +62,24 @@ class SentenceData:
                    words=words, texts=texts, words_ref=words_ref, ph_num=ph_num,
                    game_required=bool(d.get("game_required", False)))
 
-    def save(self, path: str | pathlib.Path) -> None:
-        path = pathlib.Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=1),
-                        encoding="utf8")
-
     @classmethod
-    def load(cls, path: str | pathlib.Path, name: str = "") -> "SentenceData":
-        d = json.loads(pathlib.Path(path).read_text(encoding="utf8"))
-        sd = cls.from_dict(d)
+    def _validate(cls, data, name):
+        if not isinstance(data.get("phones"), list):
+            raise ValueError("缺少音素列表")
+        for key in ("notes", "words", "texts", "words_ref", "ph_num"):
+            if not isinstance(data.get(key, []), list):
+                raise ValueError(f"{key} 需要列表")
+        if name and data.get("name") and data["name"] != name:
+            raise ValueError(f"工作文件与句名不匹配，预期为 {name}")
+        sd = cls.from_dict(data)
         if not sd.name:
             sd.name = name
         return sd
+
+    def save(self, path: str | pathlib.Path) -> None:
+        write_json(path, self.to_dict(), indent=1,
+                   validate=lambda d: self._validate(d, self.name))
+
+    @classmethod
+    def load(cls, path: str | pathlib.Path, name: str = "") -> "SentenceData":
+        return read_json(path, validate=lambda data: cls._validate(data, name))

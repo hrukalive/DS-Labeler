@@ -14,6 +14,7 @@ from functools import cache
 
 import numpy as np
 
+from core.recording import save_cache
 from core.spectrogram import magnitude_spectrum
 from engine.onnx_util import make_session, resample
 
@@ -95,11 +96,8 @@ class F0Extractor:
 
 # ---- 缓存读写 -------------------------------------------------------------
 def save_f0(path: str | pathlib.Path, f0: np.ndarray, uv: np.ndarray,
-            hop: float = RMVPE_HOP) -> None:
-    path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, f0=f0.astype(np.float32), uv=uv.astype(bool),
-                        hop=np.float32(hop))
+            hop: float = RMVPE_HOP, *, version: str = "") -> None:
+    save_cache(path, version, f0=f0.astype(np.float32), uv=uv.astype(bool), hop=np.float32(hop))
 
 
 def load_f0(path: str | pathlib.Path) -> tuple[np.ndarray, np.ndarray, float]:

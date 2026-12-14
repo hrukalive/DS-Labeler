@@ -24,6 +24,7 @@ import pathlib
 
 import numpy as np
 
+from core.recording import save_cache
 from engine.onnx_util import make_session, resample
 
 SR_IN = 44100          # 模型要求的输入采样率（上游 wrapper 硬编码）
@@ -60,11 +61,9 @@ class MouthCurveExtractor:
 
 
 # ---- 缓存读写 -------------------------------------------------------------
-def save_curve(path: str | pathlib.Path, curve: np.ndarray, fps: float = FPS) -> None:
-    path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, curve=np.asarray(curve, dtype=np.float32),
-                        fps=np.float32(fps))
+def save_curve(path: str | pathlib.Path, curve: np.ndarray, fps: float = FPS,
+               *, version: str = "") -> None:
+    save_cache(path, version, curve=np.asarray(curve, dtype=np.float32), fps=np.float32(fps))
 
 
 def load_curve(path: str | pathlib.Path) -> tuple[np.ndarray, float]:
