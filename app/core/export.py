@@ -1,29 +1,36 @@
 # -*- coding: utf-8 -*-
 """
-导出闭环：`raw/wavs/*.wav`（44.1k mono 副本）+ `raw/transcriptions.csv`。
-
-CSV 列与现役流水线（build_dataset.py + add_ph_num.py）保持一致：
-  name, ph_seq, ph_dur, ph_num, note_seq, note_dur, note_slur
-- ph_dur 取音素区间时长（秒，绝对时间轴，与 build_dataset --skip_silence_insertion 一致）
-- ph_num 由音素元辅分类重算（与 add_ph_num 算法一致）
-- note_seq 为 MIDI 整数，休止（rest）记 0
+导出数据集、CSV 和单句 .ds。三种格式共用编辑后的音素、音符及分组。
 """
 from __future__ import annotations
 
 import csv
+import json
+import math
 import pathlib
+import re
 
 import soundfile as sf
 
+from core.edit import word_phone_groups
 from core.notes import Note
 from core.paths import lang_dict
 from core.phonemes import PhonemeClassifier
 from core.sentence import SentenceData
 
 SAMPLE_RATE = 44100  # 固定 44.1k mono（与 build_dataset 输出一致）
+CSV_FIELDS = ["name", "ph_seq", "ph_dur", "ph_num", "note_seq", "note_dur", "note_slur",
+              "word_seq", "word_num"]
 
 # 词边界↔音符边界的容差（与 convert_ds.py 的 --tolerance 默认值一致）
 WORD_NOTE_TOL = 0.005
+
+
+def valid_clip_name(name: str) -> bool:
+    """句名直接拼入 wav / json / TextGrid / ds 的文件名，不能包含路径。"""
+    return (bool(name.strip()) and name not in (".", "..")
+            and not re.search(r'[<>:"/\\|?*\x00-\x1f]', name)
+            and not pathlib.PureWindowsPath(name).is_reserved())
 
 
 class ExportValidationError(Exception):
@@ -56,6 +63,12 @@ def validate_transcription(ph_seq: list[str], ph_dur: list[float], ph_num: list[
     if len(ph_seq) != len(ph_dur) or sum(ph_num) != len(ph_seq):
         errs.append(f"音素数不匹配：音素 {len(ph_seq)} / 时长 {len(ph_dur)} / "
                     f"Σph_num {sum(ph_num)}（len(ph_dur) 必须等于 Σph_num）")
+    if any(n <= 0 for n in ph_num):
+        errs.append("ph_num 必须为正整数")
+    if not note_dur:
+        errs.append("缺少音符，请先运行 GAME")
+    if any(not math.isfinite(d) or d <= 0 for d in ph_dur + note_dur):
+        errs.append("音素和音符时长必须为有限正数")
     if not (len(note_seq) == len(note_dur) == len(note_slur)):
         errs.append(f"音符三列长度不一致：seq {len(note_seq)} / dur {len(note_dur)} / "
                     f"slur {len(note_slur)}")
@@ -88,15 +101,16 @@ def validate_transcription(ph_seq: list[str], ph_dur: list[float], ph_num: list[
 def notes_to_columns(notes: list[Note]) -> tuple[list[str], list[str], list[str]]:
     """音符列表 → note_seq / note_dur / note_slur 三列。
 
-    格式与现役流水线（GAME 的 UpdateDiffSingerTranscriptionsCallback）逐字符一致：
+    与 GAME 的 UpdateDiffSingerTranscriptionsCallback 格式一致：
       - note_seq：休止记 `rest`，其余为 librosa.midi_to_note(cents=True) 的音名（如 `A#3+30`）
-      - note_dur：3 位小数（`f"{dur:.3f}"`）
+      - note_dur：整毫秒保留 3 位小数，编辑后不足毫秒的部分保留到微秒，避免累计漂移
       - note_slur：`0` / `1`
     """
     seq, dur, slur = [], [], []
     for n in sorted(notes, key=lambda x: (x.start, x.end)):
         seq.append(n.note_name())
-        dur.append(f"{n.dur:.3f}")
+        seconds = round(n.dur, 6)
+        dur.append(f"{seconds:.3f}" if seconds == round(seconds, 3) else str(seconds))
         slur.append("1" if n.slur else "0")
     return seq, dur, slur
 
@@ -110,34 +124,31 @@ def _write_wav(src: pathlib.Path, dst: pathlib.Path, samplerate: int) -> None:
     sf.write(str(dst), mono, samplerate)
 
 
-def export_dataset(out_dir: str | pathlib.Path,
-                   items: list[SentenceData],
-                   classifier: PhonemeClassifier,
-                   wav_src_dir: str | pathlib.Path,
-                   write_wavs: bool = True,
-                   samplerate: int = SAMPLE_RATE,
-                   word_sizes_by_name: dict[str, list[int]] | None = None,
-                   warnings_out: dict[str, list[str]] | None = None) -> pathlib.Path:
-    """导出数据集，返回 transcriptions.csv 路径。
-
-    word_sizes_by_name：每句的「每词音素数」（由 words 层反推），
-    **仅多音节音素系统**需要它；二分式/单音节忽略它以保证与原流水线逐字符一致。
-
-    写文件前按 convert_ds.py 的硬规则逐句校验（validate_transcription）：
-    有硬错误 → raise ExportValidationError，**不写任何产物**；
-    软问题（词/音符切分可疑）→ 收集到 warnings_out（不阻断，由调用方提示）。
-    """
-    out_dir = pathlib.Path(out_dir)
-    wav_src_dir = pathlib.Path(wav_src_dir)
-
+def _transcription_rows(items, classifier, warnings_out, word_sizes_by_name=None):
+    """先逐句校验最终写出的字段，再写文件。旧工程缺失 ph_num 时才按词典推算。"""
     rows = []
     problems: dict[str, list[str]] = {}
     for it in items:
+        if not valid_clip_name(it.name):
+            problems[it.name] = ["句名不能用作文件名"]
+            continue
         ph_seq = [m for _, _, m in it.phones]
         ph_dur = [e - s for s, e, _ in it.phones]
         if not ph_seq:
+            problems[it.name] = ["缺少音素"]
             continue
-        ph_num = classifier.compute_ph_num(ph_seq, (word_sizes_by_name or {}).get(it.name))
+        groups = word_phone_groups(it.phones, it.words)
+        word_num, word_seq = [], []
+        for (_, _, mark), indices in zip(it.words, groups):
+            if not indices and not mark.strip():  # TextGrid 的空白间隔不占音素
+                continue
+            word_num.append(len(indices))
+            word_seq.append("_".join(mark.split()) or "_".join(ph_seq[i] for i in indices))
+        if 0 in word_num:
+            problems[it.name] = ["words 层中存在未包含音素的词"]
+            continue
+        ph_num = it.ph_num or classifier.compute_ph_num(
+            ph_seq, word_num or (word_sizes_by_name or {}).get(it.name))
         n_seq, n_dur, n_slur = notes_to_columns(it.notes)
         row = {
             "name": it.name,
@@ -147,6 +158,8 @@ def export_dataset(out_dir: str | pathlib.Path,
             "note_seq": " ".join(n_seq),
             "note_dur": " ".join(n_dur),
             "note_slur": " ".join(n_slur),
+            "word_seq": " ".join(word_seq),
+            "word_num": " ".join(map(str, word_num)),
         }
         # 直接校验**将要写出的那一行**（parse 回来），与下游读到的值完全一致
         _errs, _warns = validate_transcription(
@@ -160,22 +173,78 @@ def export_dataset(out_dir: str | pathlib.Path,
         rows.append(row)
     if problems:
         raise ExportValidationError(problems)      # 先校验，再落盘
+    return rows
+
+
+def _write_rows(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+    return path
+
+
+def write_csv(out_path: pathlib.Path, items: list, classifier,
+              warnings_out: dict | None = None) -> pathlib.Path:
+    """翻新工程只导出新 CSV。"""
+    return _write_rows(pathlib.Path(out_path), _transcription_rows(items, classifier, warnings_out))
+
+
+def export_ds(out_dir: str | pathlib.Path, items: list[SentenceData],
+              classifier: PhonemeClassifier, warnings_out: dict | None = None,
+              f0_dir: pathlib.Path | None = None, *, filename: str | None = None) -> pathlib.Path:
+    """每句一个 .ds。单句另存只改输出文件名，仍按原句名查找 F0。"""
+    out_dir = pathlib.Path(out_dir)
+    if filename is not None and (len(items) != 1 or not valid_clip_name(filename)
+                                 or not filename.lower().endswith(".ds")):
+        raise ValueError("单句导出需要一个有效的 .ds 文件名")
+    rows = _transcription_rows(items, classifier, warnings_out)
+    targets = {}
+    for row in rows:
+        name = row.pop("name")
+        path = out_dir / (filename or f"{name}.ds")
+        if path.is_symlink() or path in targets:
+            raise ExportValidationError({name: ["无效或重复的 .ds 文件名"]})
+        slurs = row["note_slur"].split()
+        if slurs[0] != "0" or slurs.count("0") != len(row["ph_num"].split()):
+            raise ExportValidationError({name: [
+                "每个 ph_num 分组需由一个非连音音符开始，请修正连音或重新运行 GAME"]})
+        segment = {"offset": 0.0, "text": row["ph_seq"], **row}
+        if f0_dir is not None and (cache := f0_dir / f"{name}.npz").is_file():
+            from engine.f0 import load_f0
+            f0, _, hop = load_f0(cache)
+            segment["f0_seq"] = " ".join(f"{hz:.1f}" for hz in f0)
+            segment["f0_timestep"] = f"{hop:g}"
+        targets[path] = segment
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for path, segment in targets.items():
+        path.write_text(json.dumps([segment], ensure_ascii=False, indent=2), encoding="utf8")
+    return out_dir
+
+
+def export_dataset(out_dir: str | pathlib.Path,
+                   items: list[SentenceData],
+                   classifier: PhonemeClassifier,
+                   wav_src_dir: str | pathlib.Path,
+                   write_wavs: bool = True,
+                   samplerate: int = SAMPLE_RATE,
+                   word_sizes_by_name: dict[str, list[int]] | None = None,
+                   warnings_out: dict[str, list[str]] | None = None) -> pathlib.Path:
+    """导出数据集，返回 transcriptions.csv 路径。"""
+    out_dir = pathlib.Path(out_dir)
+    wav_src_dir = pathlib.Path(wav_src_dir)
+    rows = _transcription_rows(items, classifier, warnings_out, word_sizes_by_name)
 
     wavs_dir = out_dir / "wavs"
     csv_path = out_dir / "transcriptions.csv"
-    out_dir.mkdir(parents=True, exist_ok=True)
     if write_wavs:
         wavs_dir.mkdir(parents=True, exist_ok=True)
         for it in items:
             src = wav_src_dir / f"{it.name}.wav"
             if src.exists():
                 _write_wav(src, wavs_dir / f"{it.name}.wav", samplerate)
-    with open(csv_path, "w", encoding="utf8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=[
-            "name", "ph_seq", "ph_dur", "ph_num", "note_seq", "note_dur", "note_slur"])
-        writer.writeheader()
-        writer.writerows(rows)
-    return csv_path
+    return _write_rows(csv_path, rows)
 
 
 def unknown_report(items: list[SentenceData],
@@ -192,6 +261,6 @@ def unknown_report(items: list[SentenceData],
 
 
 __all__ = [
-    "export_dataset", "notes_to_columns", "unknown_report",
+    "export_dataset", "export_ds", "write_csv", "valid_clip_name", "notes_to_columns", "unknown_report",
     "SAMPLE_RATE", "lang_dict",
 ]

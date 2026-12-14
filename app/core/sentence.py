@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from core.notes import Note
 
-FORMAT_VERSION = 2      # v2 起工作文件带 words / texts / words_ref（v1 旧文件仍可读）
+FORMAT_VERSION = 3      # v3 保存音符组各自覆盖的音素数，旧版从源数据补齐
 
 
 @dataclass
@@ -32,6 +32,8 @@ class SentenceData:
     texts: list[tuple[float, float, str]] = field(default_factory=list)
     # 每个 word「上次同步时的音素原名列表」——word 名自动更新的基线（长度随 words）
     words_ref: list[list[str]] = field(default_factory=list)
+    ph_num: list[int] = field(default_factory=list)
+    game_required: bool = False  # 分组已变更，重跑 GAME 后才能继续编辑音符
 
     def to_dict(self) -> dict:
         return {
@@ -42,6 +44,8 @@ class SentenceData:
             "words": [[round(s, 6), round(e, 6), m] for s, e, m in self.words],
             "texts": [[round(s, 6), round(e, 6), m] for s, e, m in self.texts],
             "words_ref": [[str(x) for x in g] for g in self.words_ref],
+            "ph_num": list(self.ph_num),
+            "game_required": self.game_required,
         }
 
     @classmethod
@@ -51,8 +55,12 @@ class SentenceData:
         words = [(float(s), float(e), str(m)) for s, e, m in d.get("words", [])]
         texts = [(float(s), float(e), str(m)) for s, e, m in d.get("texts", [])]
         words_ref = [[str(x) for x in g] for g in d.get("words_ref", [])]
+        ph_num = [int(x) for x in d.get("ph_num", [])]
+        if ph_num and (min(ph_num) < 1 or sum(ph_num) != len(phones)):
+            ph_num = []  # 保留已有编辑，重新补齐分组
         return cls(name=d.get("name", ""), phones=phones, notes=notes,
-                   words=words, texts=texts, words_ref=words_ref)
+                   words=words, texts=texts, words_ref=words_ref, ph_num=ph_num,
+                   game_required=bool(d.get("game_required", False)))
 
     def save(self, path: str | pathlib.Path) -> None:
         path = pathlib.Path(path)

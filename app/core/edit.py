@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+from itertools import accumulate
 
 from core.notes import Note
 from core.sentence import SentenceData
@@ -71,7 +72,7 @@ class EditModel:
         # 快照覆盖**全部可编辑层**，这样撤销/重做能整体回滚（含 words/texts 与改名基线）
         return (list(self.data.phones), copy.deepcopy(self.data.notes),
                 list(self.data.words), list(self.data.texts),
-                copy.deepcopy(self.data.words_ref))
+                copy.deepcopy(self.data.words_ref), list(self.data.ph_num), self.data.game_required)
 
     def restore(self, snap) -> None:
         self.data.phones = list(snap[0])
@@ -79,6 +80,8 @@ class EditModel:
         self.data.words = list(snap[2])
         self.data.texts = list(snap[3])
         self.data.words_ref = copy.deepcopy(snap[4])
+        self.data.ph_num = list(snap[5])
+        self.data.game_required = snap[6]
 
     # ---- 命令 ---------------------------------------------------------
     def run(self, label: str, fn) -> None:
@@ -137,8 +140,7 @@ class EditModel:
 
 
 def _same(a, b) -> bool:
-    if (a[0] != b[0] or a[2] != b[2] or a[3] != b[3] or a[4] != b[4]
-            or len(a[1]) != len(b[1])):
+    if a[0] != b[0] or a[2:] != b[2:] or len(a[1]) != len(b[1]):
         return False
     for x, y in zip(a[1], b[1]):
         if (x.start, x.end, x.midi, x.slur, x.rest) != (y.start, y.end, y.midi, y.slur, y.rest):
@@ -149,23 +151,94 @@ def _same(a, b) -> bool:
 # ======================================================================
 # 音素：底层变更（mut_*）
 # ======================================================================
-def mut_split_phone(md: EditModel, index: int, position: float) -> bool:
+def group_intervals(phones, counts, marks=None) -> list[tuple[float, float, str]]:
+    """word_num 和 ph_num 分别在同一条音素轴上划分区间。"""
+    items = []
+    start = 0
+    for i, count in enumerate(counts):
+        end = start + count
+        items.append((phones[start][0], phones[end - 1][1],
+                      marks[i] if marks is not None else str(count)))
+        start = end
+    return items
+
+
+def seed_csv_groups(data: SentenceData, source: SentenceData) -> None:
+    """旧版工作文件只存音素和音符。保持编辑过的时间，用源分组补齐两层。"""
+    def mapped(counts):
+        if not counts or len(data.phones) == len(source.phones):
+            return list(counts)
+        if len(counts) > len(data.phones):
+            raise ValueError(f"{data.name} 的音素数少于源分组数，无法恢复分组")
+        # 旧版曾增删音素时，按时间匹配，每组至少保留一个音素。
+        cuts = [0]
+        for k, end in enumerate(accumulate(counts[:-1])):
+            t = source.phones[end][0]
+            last = len(data.phones) - len(counts) + k + 1
+            cuts.append(min(range(cuts[-1] + 1, last + 1),
+                            key=lambda i: abs(data.phones[i][0] - t)))
+        cuts.append(len(data.phones))
+        return [b - a for a, b in zip(cuts, cuts[1:])]
+
+    if not data.words and source.words:
+        counts = mapped(word_phone_counts(source.phones, source.words))
+        data.words = group_intervals(data.phones, counts, [m for _, _, m in source.words])
+    if not data.ph_num:
+        data.ph_num = mapped(source.ph_num)
+
+
+def _change_phone_count(md: EditModel, index: int, delta: int) -> None:
+    counts = md.data.ph_num
+    for k, end in enumerate(accumulate(counts)):
+        if index < end:
+            counts[k] += delta
+            md.data.game_required = True
+            if not counts[k]:
+                counts.pop(k)
+            break
+
+
+def _note_starts(md: EditModel) -> list[int]:
+    return [i for i, n in enumerate(md.notes) if not n.slur]
+
+
+def _move_block_edge(md: EditModel, group: int, t: float) -> None:
+    """移动两组音符的共用边；只有越过连音时才压缩该组的内部边界。"""
+    starts = _note_starts(md)
+    if len(starts) != len(md.data.ph_num) or not 0 < group < len(starts):
+        return
+    notes = md.notes
+    starts.append(len(notes))
+    a, b, c = starts[group - 1:group + 2]
+    if t <= notes[a].start or t >= notes[c - 1].end:
+        return
+    if t <= notes[b - 1].start + MIN_NOTE_DUR or t >= notes[b].end - MIN_NOTE_DUR:
+        # 保留组内连音数量及相对时长，避免拖过连音后出现负时长。
+        for block, start, end in ((notes[a:b], notes[a].start, t),
+                                  (notes[b:c], t, notes[c - 1].end)):
+            old = block[0].start
+            duration = block[-1].end - old
+            if duration > 0:
+                for left, right in zip(block, block[1:]):
+                    left.end = right.start = start + (left.end - old) / duration * (end - start)
+    notes[b - 1].end = notes[b].start = t
+
+
+def mut_split_phone(md: EditModel, index: int, position: float,
+                    name: str | None = None, *, left: bool = False) -> bool:
     s, e, m = md.phones[index]
-    if not (s + 1e-3 < position < e - 1e-3):
+    if not (s + MIN_PHONE_DUR <= position <= e - MIN_PHONE_DUR):
         return False
-    md.phones[index] = (s, position, m)
-    md.phones.insert(index + 1, (position, e, m))
+    new = name if name is not None else m
+    md.phones[index] = (s, position, new if left else m)
+    md.phones.insert(index + 1, (position, e, m if left else new))
+    _change_phone_count(md, index, 1)
     return True
 
 
 def mut_duplicate_phone(md: EditModel, index: int) -> bool:
-    s, e, m = md.phones[index]
-    if e - s < 1e-3:
-        return False
-    mid = (s + e) / 2.0
-    md.phones[index] = (s, mid, m)
-    md.phones.insert(index + 1, (mid, e, m))
-    return True
+    s, e, _ = md.phones[index]
+    return mut_split_phone(md, index, (s + e) / 2)
 
 
 def mut_remove_phone(md: EditModel, index: int) -> bool:
@@ -176,14 +249,46 @@ def mut_remove_phone(md: EditModel, index: int) -> bool:
     """
     if not (0 <= index < len(md.phones)):
         return False
-    removed = md.phones.pop(index)
-    rs, re = float(removed[0]), float(removed[1])
+    rs, re, _ = md.phones[index]
     prev = index - 1
-    contig = 0 <= prev < len(md.phones) and abs(md.phones[prev][1] - rs) < 1e-3
+    contig = prev >= 0 and abs(md.phones[prev][1] - rs) < EPS
+    absorb_next = (not contig and index + 1 < len(md.phones)
+                   and abs(md.phones[index + 1][0] - re) < EPS)
+    starts = _note_starts(md)
+    if starts and len(starts) == len(md.data.ph_num):
+        cuts = [0, *accumulate(md.data.ph_num)]
+        k = next(i for i, end in enumerate(cuts[1:]) if index < end)
+        if md.data.ph_num[k] == 1:
+            starts.append(len(md.notes))
+            a, b = starts[k:k + 2]
+            if contig and a:
+                md.notes[a - 1].end = re
+            elif absorb_next and b < len(md.notes):
+                md.notes[b].start = rs
+            del md.notes[a:b]
+        elif contig and index == cuts[k]:
+            _move_block_edge(md, k, re)
+    else:
+        _heal_notes_after_remove(md, rs, re, contig)
+    _change_phone_count(md, index, -1)
+    md.phones.pop(index)
     if contig:
         s, _e, mk = md.phones[prev]
         md.phones[prev] = (s, re, mk)
-    _heal_notes_after_remove(md, rs, re, contig)
+    elif absorb_next:
+        _, e, mk = md.phones[index]
+        md.phones[index] = (rs, e, mk)
+    for items in (md.words, md.texts):
+        if contig:
+            _move_edges(items, rs, re)
+        elif absorb_next:
+            _move_edges(items, re, rs)
+        for k in reversed(range(len(items))):
+            s, e, _ = items[k]
+            if e <= s + EPS or (abs(s - rs) < EPS and abs(e - re) < EPS):
+                if items is md.words and len(md.data.words_ref) == len(items):
+                    md.data.words_ref.pop(k)
+                items.pop(k)
     return True
 
 
@@ -257,10 +362,16 @@ def mut_set_boundary(md: EditModel, index: int, new_t: float,
         p[index] = (new_t, e, mk)
     for items in (md.words, md.texts):
         _move_edges(items, old_t, new_t)
-    for nt in md.notes:
-        if abs(nt.start - old_t) < 1e-3:
+    cuts = list(accumulate(md.data.ph_num[:-1]))
+    if index in cuts and len(_note_starts(md)) == len(md.data.ph_num):
+        _move_block_edge(md, cuts.index(index) + 1, new_t)
+        return True
+    for i, nt in enumerate(md.notes):
+        if (abs(nt.start - old_t) < 1e-3 and new_t < nt.end
+                and (not i or md.notes[i - 1].start < new_t)):
             nt.start = new_t
-        if abs(nt.end - old_t) < 1e-3:
+        if (abs(nt.end - old_t) < 1e-3 and new_t > nt.start
+                and (i + 1 == len(md.notes) or new_t < md.notes[i + 1].end)):
             nt.end = new_t
     md.notes.sort(key=lambda x: (x.start, x.end))
     return True
@@ -313,15 +424,95 @@ def tier_move_limits(items, t: float, eps: float = EPS) -> tuple[float, float]:
     return lo, hi
 
 
+def _split_block_note(md: EditModel, group: int, t: float) -> bool:
+    """切分处已有连音就改为组首，否则沿用被切音符的音高和休止状态。"""
+    starts = _note_starts(md)
+    if len(starts) != len(md.data.ph_num):
+        return True  # 尚无音符或旧数据未对齐，保留现有音符，供重跑 GAME
+    starts.append(len(md.notes))
+    first, end = starts[group:group + 2]
+    for i in range(first + 1, end):
+        a, b = md.notes[i - 1], md.notes[i]
+        if abs(b.start - t) <= 1e-3 and a.start < t < b.end:
+            a.end = b.start = t
+            b.slur = False
+            return True
+    for i in range(first, end):
+        if mut_split_note(md, i, t):
+            md.notes[i + 1].slur = False
+            return True
+    return False
+
+
+def _collapse_ph_num(md: EditModel, group: int, edge: int) -> None:
+    """删除归零组及其连音，保留音素，区间并入共享此边的邻组。"""
+    counts = md.data.ph_num
+    edge = max(1, min(edge, len(counts) - 1))  # 从句首或句尾往内拖时只有一个邻组
+    starts = _note_starts(md)
+    if len(starts) == len(counts):
+        starts.append(len(md.notes))
+        a, b = starts[group:group + 2]
+        if group == edge:
+            md.notes[a - 1].end = md.notes[b - 1].end
+        else:
+            md.notes[b].start = md.notes[a].start
+        del md.notes[a:b]
+    counts[edge - 1] += counts.pop(edge)
+
+
+def _drag_ph_num(md: EditModel, old_t: float, new_t: float, *, insert: bool,
+                 allow_remove: bool = True) -> float | None:
+    counts = md.data.ph_num
+    if not counts:
+        return None
+    cuts = [0, *accumulate(counts)]
+    times = [s for s, _, _ in md.phones] + [md.phones[-1][1]]
+    for k, cut in enumerate(cuts):
+        if abs(times[cut] - old_t) >= EPS:
+            continue
+        margin = 0 if allow_remove else 1
+        lo = cuts[k - 1] + margin if k > 0 else cut
+        hi = cuts[k + 1] - margin if k < len(counts) else cut
+        idx = min(range(lo, hi + 1), key=lambda i: abs(times[i] - new_t))
+        t = times[idx]
+        if idx == cut:
+            return t
+        group = k - 1 if idx < cut else k
+        if idx in (cuts[group], cuts[group + 1]):
+            if len(counts) == 1:
+                return None
+            _collapse_ph_num(md, group, k)
+        elif insert:
+            if not _split_block_note(md, group, t):
+                return None
+            counts[group:group + 1] = [idx - cuts[group], cuts[group + 1] - idx]
+        elif 0 < k < len(counts):
+            counts[k - 1:k + 1] = [idx - cuts[k - 1], cuts[k + 1] - idx]
+            _move_block_edge(md, k, t)
+        else:
+            return None
+        md.data.game_required = True
+        return t
+    return None
+
+
+def mut_insert_ph_num(md: EditModel, old_t: float, new_t: float) -> float | None:
+    """普通拖动将拖出的音素划为新组，拖到另一端则删除归零的组。"""
+    return _drag_ph_num(md, old_t, new_t, insert=True)
+
+
 def mut_move_tier_time(md: EditModel, tier: str, old_t: float, new_t: float) -> float | None:
-    """拖动 words / texts 层里时间 ≈ old_t 的**一组边**（拖动中的实时预览，不入撤销栈）。
+    """拖动层间分界（拖动中的实时预览，不入撤销栈）。
 
     同一时间上的相邻条目 end/start 一起动 → 该条边界整体平移，层内仍连续。
     - words 层：texts 层里同时间对齐的边一起移动；**不动 phones**。
+    - ph_num 层：按音素序号调整两侧计数和对应的音符组边界。
     - texts 层：只动自己。
     可用范围取「本层 + （words 时的）texts 层」的交集后夹取。
     返回实际落点时间（夹取后）；该时间无边界可动时返回 None。
     """
+    if tier == "ph_num":
+        return _drag_ph_num(md, old_t, new_t, insert=False)
     items = md.words if tier == "words" else md.texts
     if not tier_edges_at(items, old_t):
         return None
@@ -329,6 +520,13 @@ def mut_move_tier_time(md: EditModel, tier: str, old_t: float, new_t: float) -> 
     if tier == "words":
         l2, h2 = tier_move_limits(md.texts, old_t)
         lo, hi = max(lo, l2), min(hi, h2)
+        if abs(old_t - items[0][0]) < EPS or abs(old_t - items[-1][1]) < EPS:
+            return None
+        # 只允许落在音素分界，不能把相邻词压成空词。
+        splits = [s for s, _, _ in md.phones[1:] if lo <= s <= hi]
+        if not splits:
+            return None
+        new_t = min(splits, key=lambda s: abs(s - new_t))
     if hi < lo:
         hi = lo
     new_t = max(lo, min(hi, new_t))
@@ -336,6 +534,31 @@ def mut_move_tier_time(md: EditModel, tier: str, old_t: float, new_t: float) -> 
     if tier == "words":
         _move_edges(md.texts, old_t, new_t)
     return new_t
+
+
+def word_split_point(md: EditModel, index: int, position: float) -> float | None:
+    if not 0 <= index < len(md.words):
+        return None
+    s, e, _ = md.words[index]
+    indices = word_phone_groups(md.phones, md.words)[index]
+    splits = (md.phones[i][0] for i in indices[1:])
+    return min((t for t in splits if s + EPS < t < e - EPS),
+               key=lambda t: abs(t - position), default=None)
+
+
+def split_word(model: EditModel, index: int, position: float, name: str, *, left=False) -> bool:
+    """在词内最近的音素分界切开，原词名留在另一侧。"""
+    t = word_split_point(model, index, position)
+    name = name.strip()
+    if t is None or not name:
+        return False
+    before = model.snapshot()
+    s, e, mark = model.words[index]
+    model.words[index:index + 1] = [(s, t, name if left else mark), (t, e, mark if left else name)]
+    # 同步标准工程的基线，避免音素归属变化覆盖刚输入的词名。
+    model.data.words_ref = [[model.phones[i][2] for i in group]
+                            for group in word_phone_groups(model.phones, model.words)]
+    return model.commit_snapshot("切分词", before)
 
 
 def mut_duplicate_tier_item(md: EditModel, tier: str, index: int) -> bool:
@@ -347,6 +570,10 @@ def mut_duplicate_tier_item(md: EditModel, tier: str, index: int) -> bool:
     if e - s < 1e-3:
         return False
     mid = (s + e) / 2.0
+    if tier == "words":
+        mid = word_split_point(md, index, mid)
+        if mid is None:
+            return False
     items[index] = (s, mid, m)
     items.insert(index + 1, (mid, e, m))
     if tier == "words":
@@ -371,6 +598,9 @@ def mut_remove_tier_item(md: EditModel, tier: str, index: int) -> bool:
     if 0 <= prev < len(items) and abs(float(items[prev][1]) - rs) < 1e-3:
         s, _e, mk = items[prev]
         items[prev] = (s, re, mk)
+    elif tier == "words" and index < len(items) and abs(items[index][0] - re) < EPS:
+        _, e, mk = items[index]
+        items[index] = (rs, e, mk)
     if tier == "words":
         ref = md.data.words_ref
         if len(ref) == len(items) + 1:
@@ -389,18 +619,16 @@ def mut_rename_tier_item(md: EditModel, tier: str, idx: int, name: str) -> bool:
 
 def duplicate_tier_item(model: EditModel, tier: str, index: int) -> bool:
     """Ctrl+D：words / texts 条目从中点切两半、两块同名（一次点击 = 一条可撤销命令）。"""
-    items = model.words if tier == "words" else model.texts
-    if not (0 <= index < len(items)) or items[index][1] - items[index][0] < 1e-3:
+    before = model.snapshot()
+    if not mut_duplicate_tier_item(model, tier, index):
         return False
-    model.run("复制词" if tier == "words" else "复制短语",
-              lambda md: mut_duplicate_tier_item(md, tier, index))
-    return True
+    return model.commit_snapshot("复制词" if tier == "words" else "复制短语", before)
 
 
 def remove_tier_item(model: EditModel, tier: str, index: int) -> bool:
     """Delete：删除 words / texts 条目（与前一连续则并入前一条目）。"""
     items = model.words if tier == "words" else model.texts
-    if not (0 <= index < len(items)):
+    if not (0 <= index < len(items)) or (tier == "words" and len(items) == 1):
         return False
     model.run("删除词" if tier == "words" else "删除短语",
               lambda md: mut_remove_tier_item(md, tier, index))
@@ -512,7 +740,18 @@ def note_word_labels(md: EditModel, classifier=None) -> list[str]:
 
 
 def note_labels(md: EditModel, classifier) -> list[str]:
-    """音符标签入口：有 words 层 → 按 word 显示；翻新工程（无 words 层）→ 元音核心启发式。"""
+    """音符组看 ph_num，与歌词的 word_num 独立。"""
+    if md.data.ph_num and len(_note_starts(md)) == len(md.data.ph_num):
+        phones = iter(md.phones)
+        counts = iter(md.data.ph_num)
+        labels = []
+        for note in md.notes:
+            if note.slur:
+                labels.append("R" if note.rest else "-")
+            else:
+                names = [_ph_disp(classifier, next(phones)[2]) for _ in range(next(counts))]
+                labels.append("R" if note.rest else " ".join(names))
+        return labels
     if md.data.words:
         return note_word_labels(md, classifier)
     return note_cv_labels(md, classifier)
@@ -540,13 +779,17 @@ def clamp_boundary(md: EditModel, index: int, t: float,
 
 
 # ---- 音素：公开命令 ------------------------------------------------------
-def split_phone(model: EditModel, index: int, position: float) -> bool:
-    """剪刀切分：点击位置一分为二，两半同名（连续模式语义）。"""
+def split_phone(model: EditModel, index: int, position: float,
+                name: str | None = None, *, left: bool = False) -> bool:
+    """在点击处切分并为指定一侧命名，另半保留原名。"""
     if not (0 <= index < len(model.phones)):
         return False
-    if not (model.phones[index][0] + 1e-3 < position < model.phones[index][1] - 1e-3):
+    if name is not None and (not name or any(c.isspace() for c in name)):
         return False
-    model.run("切分音素", lambda md: mut_split_phone(md, index, position))
+    s, e, _ = model.phones[index]
+    if not (s + MIN_PHONE_DUR <= position <= e - MIN_PHONE_DUR):
+        return False
+    model.run("切分音素", lambda md: mut_split_phone(md, index, position, name, left=left))
     return True
 
 
@@ -554,7 +797,7 @@ def duplicate_phone(model: EditModel, index: int) -> bool:
     """Ctrl+D：中点切开、两半同名（连续模式语义）。"""
     if not (0 <= index < len(model.phones)):
         return False
-    if model.phones[index][1] - model.phones[index][0] < 1e-3:
+    if model.phones[index][1] - model.phones[index][0] < 2 * MIN_PHONE_DUR:
         return False
     model.run("复制音素", lambda md: mut_duplicate_phone(md, index))
     return True
@@ -640,6 +883,13 @@ def mut_move_note_edge(md: EditModel, index: int, which: str, t: float,
         return False          # 首音符左端固定，保证总时长
     if which == "end" and index == len(notes) - 1:
         return False          # 末音符右端固定
+    edge = index if which == "start" else index + 1
+    starts = _note_starts(md)
+    if edge in starts and len(starts) == len(md.data.ph_num):
+        k = starts.index(edge)
+        cut = sum(md.data.ph_num[:k])
+        # 仅在 ph_num 行允许拖到零，调整音符时不删除相邻音符。
+        return _drag_ph_num(md, md.phones[cut][0], t, insert=False, allow_remove=False) is not None
     nt = notes[index]
 
     if which == "start":
@@ -649,6 +899,8 @@ def mut_move_note_edge(md: EditModel, index: int, which: str, t: float,
         lo = nt.start + MIN_NOTE_DUR
         hi = (notes[index + 1].end - MIN_NOTE_DUR) if index + 1 < len(notes) else _song_end(md, phone_end_limit)
 
+    if hi < lo:  # 很短的连音组容不下两侧最小时长时，保留现有分界。
+        return False
     snap = nearest_phone_boundary(md, t, snap_tol)
     if snap is not None and lo <= snap <= hi:
         t = snap
@@ -796,15 +1048,39 @@ def note_cv_labels(md: EditModel, classifier) -> list[str]:
 def mut_toggle_slur(md: EditModel, index: int) -> bool:
     if not (0 <= index < len(md.notes)) or md.notes[index].rest:
         return False
-    md.notes[index].slur = not md.notes[index].slur
-    return True
+    return mut_set_note_slur(md, index, not md.notes[index].slur)
+
+
+def _merge_note_groups(md: EditModel, index: int) -> None:
+    starts = _note_starts(md)
+    counts = md.data.ph_num
+    if index in starts[1:] and len(starts) == len(counts):
+        k = starts.index(index)
+        counts[k - 1] += counts.pop(k)
+        md.data.game_required = True
 
 
 def mut_set_note_slur(md: EditModel, index: int, value: bool) -> bool:
-    if not (0 <= index < len(md.notes)) or md.notes[index].rest:
+    if not (0 <= index < len(md.notes)) or md.notes[index].rest or (index == 0 and value):
         return False
     if md.notes[index].slur == bool(value):
         return False
+    starts = _note_starts(md)
+    counts = md.data.ph_num
+    if value:
+        _merge_note_groups(md, index)
+    elif starts and len(starts) == len(counts) and index > starts[0]:
+        k = sum(i < index for i in starts) - 1
+        lo = sum(counts[:k])
+        hi = lo + counts[k]
+        if hi - lo < 2:
+            return False  # 先切分音素，避免产生空组
+        cut = min(range(lo + 1, hi), key=lambda i: abs(md.phones[i][0] - md.notes[index].start))
+        counts[k:k + 1] = [cut - lo, hi - cut]
+        md.data.game_required = True
+        md.notes[index].slur = False
+        _move_block_edge(md, k + 1, md.phones[cut][0])
+        return True
     md.notes[index].slur = bool(value)
     return True
 
@@ -821,9 +1097,11 @@ def mut_set_note_rest(md: EditModel, index: int, value: bool) -> bool:
     n = md.notes[index]
     if n.rest == bool(value):
         return False
+    if value and n.slur:
+        mut_set_note_slur(md, index, False)
     n.rest = bool(value)
     if n.rest:
-        n.midi, n.slur = 0.0, False         # 无声：midi 归零占位；无声音符不可能连音
+        n.midi = 0.0
     elif n.midi < PITCH_MIN:
         prev = next((md.notes[j] for j in range(index - 1, -1, -1)
                      if not md.notes[j].rest), None)
@@ -840,6 +1118,7 @@ def mut_merge_notes(md: EditModel, index: int) -> bool:
     a, b = md.notes[index], md.notes[index + 1]
     if abs(a.end - b.start) > 1e-3:
         return False
+    _merge_note_groups(md, index + 1)
     a.end = b.end
     del md.notes[index + 1]
     return True
@@ -848,6 +1127,13 @@ def mut_merge_notes(md: EditModel, index: int) -> bool:
 def mut_delete_note(md: EditModel, index: int) -> bool:
     if not (0 <= index < len(md.notes)):
         return False
+    if md.data.ph_num and len(md.notes) > 1:
+        if index == 0 or (index + 1 < len(md.notes) and md.notes[index + 1].slur):
+            _merge_note_groups(md, index + 1)
+            md.notes[index + 1].start = md.notes[index].start
+            md.notes[index + 1].slur = md.notes[index].slur
+        else:
+            return mut_merge_notes(md, index - 1)
     del md.notes[index]
     return True
 
@@ -893,19 +1179,15 @@ def toggle_slur(model: EditModel, index: int) -> bool:
     """切换连音标记：slur=True 表示与前一个音符连唱（同一词内）。"""
     if not (0 <= index < len(model.notes)) or model.notes[index].rest:
         return False
-    model.run("切换连音", lambda md: mut_toggle_slur(md, index))
-    return True
+    return set_note_slur(model, index, not model.notes[index].slur)
 
 
 def set_note_slur(model: EditModel, index: int, value: bool) -> bool:
     """右键菜单「设为连音 / 取消连音」：按**目标状态**设置（比 toggle 更明确）。"""
-    if not (0 <= index < len(model.notes)) or model.notes[index].rest:
+    before = model.snapshot()
+    if not mut_set_note_slur(model, index, value):
         return False
-    if model.notes[index].slur == bool(value):
-        return False                        # 已是该状态 → 不记一条空操作
-    model.run("设为连音" if value else "取消连音",
-              lambda md: mut_set_note_slur(md, index, value))
-    return True
+    return model.commit_snapshot("设为连音" if value else "取消连音", before)
 
 
 def set_note_rest(model: EditModel, index: int, value: bool) -> bool:

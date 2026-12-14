@@ -1,27 +1,24 @@
 # -*- coding: utf-8 -*-
 """
-旧数据集（翻新）csv 读写：`transcriptions.csv` ↔ SentenceData。
+翻新工程 csv 读写：`transcriptions.csv` ↔ SentenceData。
 
 翻新工程的数据目录是**上游流水线的领地**，本工具**只读**它（不往目录里写任何东西），
 自己的工程文件与 F0 缓存一律落在软件根目录的 `refurbish/`（见 core.project）。
 
   - 输入：一个数据目录（自动探测 `wavs/` 或 `wav/` 或根下 *.wav + `transcriptions.csv`）
-  - 层：**只有 phones 层**（旧数据无 words/texts；不做重新自动 GAME）
-  - 音符：直接取 csv 的 note_seq / note_dur / note_slur（不做 GAME 推理）
-  - 输出：只写一个新 csv，不写 TextGrid、不拷 wav
-
-ph_num 由音素元辅分类（二分式）重算；若所选主语言是多音节系统，
-会提示「无 words 层 → ph_num 退化为二分式」。
+  - word_num 和 ph_num 分别描述词与音符组所辖的音素数，两者的分界可以不同。
+  - 音符直接取 csv 的 note_seq / note_dur / note_slur。
 """
 from __future__ import annotations
 
 import csv
+import math
 import pathlib
 import re
 
-from core.export import ExportValidationError, notes_to_columns, validate_transcription
+from core.edit import group_intervals
+from core.export import CSV_FIELDS, valid_clip_name, write_csv
 
-CSV_FIELDS = ["name", "ph_seq", "ph_dur", "ph_num", "note_seq", "note_dur", "note_slur"]
 _NOTE_RE = re.compile(r"^([A-Ga-g])(#|b)?(-?\d+)([+-]\d+)?$")
 
 
@@ -76,13 +73,40 @@ def detect_source(root: pathlib.Path) -> tuple[pathlib.Path | None, pathlib.Path
     return None, None
 
 
+def _named_rows(f):
+    seen = set()
+    for ri, row in enumerate(csv.DictReader(f), 1):
+        name = (row.get("name") or "").strip() or f"row{ri}"
+        if not valid_clip_name(name) or name.casefold() in seen:
+            raise ValueError(f"CSV 第 {ri} 条：无效或重复的句名 {name!r}")
+        seen.add(name.casefold())
+        yield name, row
+
+
 def read_csv_names(csv_path: pathlib.Path) -> list[str]:
     """只读 csv 的 name 列（列表刷新用，避免整表重新解析）。"""
-    out: list[str] = []
-    with open(csv_path, "r", encoding="utf8", newline="") as f:
-        for ri, row in enumerate(csv.DictReader(f)):
-            out.append((row.get("name") or "").strip() or f"row{ri + 1}")
-    return out
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        return [name for name, _ in _named_rows(f)]
+
+
+def _durations(row, name, field, size):
+    try:
+        values = [float(x) for x in (row.get(field) or "").split()]
+    except ValueError as exc:
+        raise ValueError(f"{name}: {field} 含有无效时长") from exc
+    if len(values) != size or any(not math.isfinite(d) or d <= 0 for d in values):
+        raise ValueError(f"{name}: {field} 需要 {size} 个有限正数")
+    return values
+
+
+def _counts(row, name, field, phone_count):
+    try:
+        counts = [int(x) for x in (row.get(field) or "").split()]
+    except ValueError as exc:
+        raise ValueError(f"{name}: {field} 必须为正整数序列") from exc
+    if counts and (min(counts) <= 0 or sum(counts) != phone_count):
+        raise ValueError(f"{name}: {field} 必须为正整数，且总和等于音素数 {phone_count}")
+    return counts
 
 
 def read_csv_items(csv_path: pathlib.Path) -> list:
@@ -94,63 +118,33 @@ def read_csv_items(csv_path: pathlib.Path) -> list:
     from core.sentence import SentenceData
 
     out = []
-    with open(csv_path, "r", encoding="utf8", newline="") as f:
-        for ri, row in enumerate(csv.DictReader(f)):
-            name = (row.get("name") or "").strip() or f"row{ri + 1}"
+    with open(csv_path, "r", encoding="utf-8-sig", newline="") as f:
+        for name, row in _named_rows(f):
             ph = (row.get("ph_seq") or "").split()
-            durs = [float(x) for x in (row.get("ph_dur") or "").split()]
+            durs = _durations(row, name, "ph_dur", len(ph))
             phones, t = [], 0.0
             for m, d in zip(ph, durs):
                 phones.append((t, t + d, m))
                 t += d
+            ph_num = _counts(row, name, "ph_num", len(ph))
+            word_num = _counts(row, name, "word_num", len(ph))
+            word_seq = (row.get("word_seq") or "").split()
+            if len(word_seq) != len(word_num):
+                raise ValueError(f"{name}: word_seq 与 word_num 长度不一致")
+            words = group_intervals(phones, word_num, word_seq)
             nseq = (row.get("note_seq") or "").split()
-            ndur = [float(x) for x in (row.get("note_dur") or "").split()]
+            ndur = _durations(row, name, "note_dur", len(nseq))
             nslur = (row.get("note_slur") or "").split()
+            if nslur and (len(nslur) != len(nseq) or set(nslur) - {"0", "1"}):
+                raise ValueError(f"{name}: note_slur 需要 {len(nseq)} 个 0 或 1")
             notes, t = [], 0.0
             for i, (tok, d) in enumerate(zip(nseq, ndur)):
                 midi, rest = parse_note_token(tok)
                 if midi is None:                      # 无法解析 → 当休止，保证时间轴完整
                     midi, rest = 0.0, True
-                slur = (nslur[i] == "1") if i < len(nslur) else False
+                slur = nslur[i] == "1" if nslur else False
                 notes.append(Note(t, t + d, midi, slur=slur, rest=rest))
                 t += d
-            out.append(SentenceData(name=name, phones=phones, notes=notes))
+            out.append(SentenceData(name=name, phones=phones, notes=notes,
+                                    words=words, ph_num=ph_num))
     return out
-
-
-def write_csv(out_path: pathlib.Path, items: list, classifier,
-              warnings_out: dict | None = None) -> pathlib.Path:
-    """写出新 csv（列序与主流程一致）。写盘前按 convert_ds 硬规则逐句校验，不过则拒写。"""
-    out_path = pathlib.Path(out_path)
-    rows, problems = [], {}
-    for it in items:
-        ph_seq = [m for _, _, m in it.phones]
-        ph_dur = [e - s for s, e, _ in it.phones]
-        ph_num = classifier.compute_ph_num(ph_seq)      # 无 words 层 → 二分式
-        n_seq, n_dur, n_slur = notes_to_columns(it.notes)
-        row = {
-            "name": it.name,
-            "ph_seq": " ".join(ph_seq),
-            "ph_dur": " ".join(str(round(d, 6)) for d in ph_dur),
-            "ph_num": " ".join(str(x) for x in ph_num),
-            "note_seq": " ".join(n_seq),
-            "note_dur": " ".join(n_dur),
-            "note_slur": " ".join(n_slur),
-        }
-        errs, warns = validate_transcription(
-            row["ph_seq"].split(), [float(x) for x in row["ph_dur"].split()],
-            [int(x) for x in row["ph_num"].split()], row["note_seq"].split(),
-            [float(x) for x in row["note_dur"].split()], row["note_slur"].split())
-        if errs:
-            problems[it.name] = errs
-        if warns and warnings_out is not None:
-            warnings_out[it.name] = warns
-        rows.append(row)
-    if problems:
-        raise ExportValidationError(problems)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        w.writeheader()
-        w.writerows(rows)
-    return out_path

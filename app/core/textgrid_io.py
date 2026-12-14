@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-TextGrid 读写：texts / words / phones 三层。
-  - phones 可编辑（DS-Labeler 的工作对象，保留语言前缀）
-  - texts / words 只读参照（导出时由 phones 反推 words）
+TextGrid 读写：words / phones，以及标准工程的 texts 层。
 """
 from __future__ import annotations
 
@@ -123,7 +121,8 @@ def write_praat_textgrid(path: pathlib.Path, xmax: float,
             lines.append(f"        intervals [{ii}]:")
             lines.append(f"            xmin = {_fnum(a)}")
             lines.append(f"            xmax = {_fnum(b)}")
-            lines.append(f'            text = "{m}"')
+            mark = m.replace('"', '""')
+            lines.append(f'            text = "{mark}"')
     pathlib.Path(path).write_text("\n".join(lines) + "\n", encoding="utf8")
 
 
@@ -131,9 +130,9 @@ def write_edited_textgrid(tg_path: pathlib.Path,
                           phones: list[tuple[float, float, str]],
                           words: list[tuple[float, float, str]] | None = None,
                           texts: list[tuple[float, float, str]] | None = None,
-                          xmax: float | None = None) -> None:
+                          xmax: float | None = None, *, include_texts: bool = True) -> None:
     """
-    用编辑后的三层（phones / words / texts）覆盖写出 TextGrid。
+    用编辑后的分层写出 TextGrid。翻新工程使用 include_texts=False 导出 words / phones。
 
     words / texts 现在**由用户编辑**（拖边界 + 双击改名），这里直接落盘，
     不再由 phones 反推。words 为空时（罕见）退化为「每音素一词」；
@@ -146,16 +145,17 @@ def write_edited_textgrid(tg_path: pathlib.Path,
     texts = [(float(s), float(e), str(m)) for s, e, m in (texts or [])]
     if not words:
         words = [(s, e, m) for s, e, m in phones]      # 退化：每音素一词
-    if not texts:
+    if not include_texts:
+        texts = []
+    elif not texts:
         texts = [(s, e, "") for s, e, _m in words]
     ends = ([e for _s, e, _m in phones] + [e for _s, e, _m in words]
             + [e for _s, e, _m in texts])
     end = float(xmax) if xmax is not None else max([0.001] + ends)
-    write_praat_textgrid(tg_path, end, [
-        ("texts", texts),
-        ("words", words),
-        ("phones", phones),
-    ])
+    tiers = [("words", words), ("phones", phones)]
+    if include_texts:
+        tiers.insert(0, ("texts", texts))
+    write_praat_textgrid(tg_path, end, tiers)
 
 
 # ======================================================================
