@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-RMVPE F0 提取（ONNX，DirectML GPU 优先）。
+RMVPE F0 提取（ONNX，支持 RVC 的 mel 输入和内置前后处理的波形输入）。
 
 - 输入：任意采样率 mono float32；内部重采样到 16kHz
 - 输出：f0（Hz，未发声帧为 0）+ uv（bool，**True = 未发声**，与 RMVPE 参考一致），
@@ -20,6 +20,20 @@ RMVPE_HOP = 0.01          # 帧长 10ms
 RMVPE_THRESHOLD = 0.03    # 与 rmvpe 参考实现一致
 
 
+def _decode_salience(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """RVC 每帧输出 360 个音高分数。仅在峰值左右各 4 格内做加权平均。"""
+    voiced = scores.max(axis=1) > RMVPE_THRESHOLD
+    f0 = np.zeros(len(scores), dtype=np.float32)
+    rows = np.flatnonzero(voiced)[:, None]
+    peaks = scores.argmax(axis=1)[voiced, None]
+    bins = peaks + np.arange(-4, 5)
+    weights = np.pad(scores, ((0, 0), (4, 4)))[rows, bins + 4]
+    mean_bin = (bins * weights).sum(axis=1) / weights.sum(axis=1)
+    # 第 0 格为 31.7 Hz，每格 20 音分，即每八度 60 格。
+    f0[voiced] = 31.7 * 2 ** (mean_bin / 60)
+    return f0, ~voiced
+
+
 class F0Extractor:
     """RMVPE ONNX 包装（懒加载，进程内复用）。"""
 
@@ -36,11 +50,35 @@ class F0Extractor:
         """返回 (f0[Hz], uv[bool])，帧长 0.01s。"""
         self._ensure()
         x = resample(samples, sr, RMVPE_SR)
+        inputs = self._session.get_inputs()
+        outputs = self._session.get_outputs()
+        if (len(inputs) == len(outputs) == 1 and len(inputs[0].shape) == 3
+                and inputs[0].shape[1] == 128):
+            return self._extract_rvc(x, inputs[0].name, outputs[0].name)
+        if {i.name for i in inputs} != {"waveform", "threshold"}:
+            raise ValueError(f"不支持的 RMVPE 输入: {[(i.name, i.shape) for i in inputs]}")
         waveform = x[None, :].astype(np.float32)
         threshold = np.array(RMVPE_THRESHOLD, dtype=np.float32)
         f0, uv = self._session.run(
             ["f0", "uv"], {"waveform": waveform, "threshold": threshold})
         return f0[0].astype(np.float32), uv[0].astype(bool)
+
+    def _extract_rvc(self, x: np.ndarray, input_name: str,
+                     output_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """RVC 的 ONNX 只包含网络，输入是固定参数的 log-mel 幅度谱。"""
+        import librosa
+
+        mel = librosa.feature.melspectrogram(
+            y=x, sr=RMVPE_SR, n_fft=1024, hop_length=round(RMVPE_SR * RMVPE_HOP), pad_mode="reflect",
+            power=1.0, n_mels=128, htk=True, fmin=30, fmax=8000)
+        log_mel = np.log(np.maximum(mel, 1e-5))
+        # 网络按 32 帧对齐，仅保留原始时间轴上的帧。
+        frames = log_mel.shape[1]
+        padded = np.pad(log_mel, ((0, 0), (0, -frames % 32)))
+        scores, = self._session.run([output_name], {input_name: padded[None, :]})
+        if scores.shape != (1, padded.shape[1], 360):
+            raise ValueError(f"不支持的 RMVPE 输出维度: {scores.shape}")
+        return _decode_salience(scores[0, :frames])
 
 
 # ---- 缓存读写 -------------------------------------------------------------
