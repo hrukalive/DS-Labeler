@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-音频引擎：加载 WAV、播放当前视窗音频（播放头不跟随）。
+音频引擎：加载 WAV、按指定时间范围播放、琴键试听。
 使用 sounddevice。
 """
 from __future__ import annotations
@@ -49,7 +49,7 @@ class AudioEngine:
         self._data: np.ndarray | None = None      # float32 mono
         self._sr: int = 44100
         self._playing = False
-        self._play_start_sample: int = 0          # 播放起始采样点（视窗起点）
+        self._play_start_sample: int = 0          # 本次播放的起始采样点
         self._play_wall: float = 0.0              # 播放开始的墙钟（perf_counter）
         self._play_len: float = 0.0               # 播放段时长（秒）
         # ---- 试听音（琴键列按住发声）：一条常驻流 + 无缝循环缓冲 ----
