@@ -18,15 +18,13 @@ import re
 
 from core.edit import group_intervals
 from core.export import CSV_FIELDS, valid_clip_name, write_csv
+from core.notes import NOTE_NAMES
 
 _NOTE_RE = re.compile(r"^([A-Ga-g])(#|b)?(-?\d+)([+-]\d+)?$")
 
 
 def parse_note_token(tok: str) -> tuple[float | None, bool]:
-    """`C4` / `A#3+30` / `rest` → (midi 浮点, 是否休止)。
-
-    音分后缀必须保留（librosa.note_to_midi 不解析音分，故拆出后缀自行换算）。
-    """
+    """`C4` / `A#3+30` / `rest` → (midi 浮点, 是否休止)。"""
     tok = (tok or "").strip()
     if not tok or tok.lower() == "rest":
         return 0.0, True
@@ -34,10 +32,10 @@ def parse_note_token(tok: str) -> tuple[float | None, bool]:
     if not m:
         return None, False
     letter, acc, octv, cents = m.groups()
-    import librosa
+    pitch = NOTE_NAMES.index(letter.upper()) + {"#": 1, "b": -1, None: 0}[acc]
     try:
-        midi = float(librosa.note_to_midi(letter.upper() + (acc or "") + octv))
-    except Exception:
+        midi = float(12 * (int(octv) + 1) + pitch)
+    except (ValueError, OverflowError):
         return None, False
     if cents:
         midi += float(cents) / 100.0

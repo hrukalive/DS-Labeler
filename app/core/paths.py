@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import os
 import pathlib
+import sys
 
-# core/paths.py → parents: [0]=core, [1]=app, [2]=DS-Labeler 根
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-APP_DIR = ROOT / "app"
-ASSETS_DIR = ROOT / "assets"
+# 单文件运行时，只有内置资源位于临时解包目录。模型和用户数据留在 EXE 旁。
+APP_DIR = pathlib.Path(__file__).resolve().parents[1]
+if "__compiled__" in globals():
+    ROOT = pathlib.Path(sys.argv[0]).resolve().parent
+    ASSETS_DIR = APP_DIR / "assets"
+else:
+    ROOT = APP_DIR.parent
+    ASSETS_DIR = ROOT / "assets"
 ENGINE_DIR = ROOT / "engine"
 MODELS_DIR = ROOT / "models"
 
@@ -26,9 +31,13 @@ REFURBISH_DIR = pathlib.Path(
 
 # 推理模型
 RMVPE_MODEL = MODELS_DIR / "rmvpe" / "rmvpe.onnx"
-GAME_MODEL_DIR = ENGINE_DIR / "GAME-ONNX" / "GAME-1.0.3-medium-onnx"
-if not (GAME_MODEL_DIR / "config.json").is_file() and (GAME_MODEL_DIR.parent / "config.json").is_file():
-    GAME_MODEL_DIR = GAME_MODEL_DIR.parent
+# 优先使用 models，兼容原 engine 目录和上游压缩包的版本子目录。
+GAME_MODEL_DIR = next(
+    (folder for base in (MODELS_DIR / "GAME-ONNX", ENGINE_DIR / "GAME-ONNX")
+     for folder in (base / "GAME-1.0.3-medium-onnx", base)
+     if (folder / "config.json").is_file()),
+    MODELS_DIR / "GAME-ONNX",
+)
 # 口型（开口度）提取：R3MOE 的 ONNX 导出（自备，见 README/CREDITS）。
 # 上游：https://github.com/KakaruHayate/R3MOE（MPL-2.0）。本仓库不打包权重。
 MOUTH_MODEL = MODELS_DIR / "r3moe" / "opec.onnx"
@@ -43,5 +52,8 @@ def lang_dict(lang: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
     **四个语言（zh / ja / en / yue）的元辅表与英文流音都在这里**，是音素分类的
     唯一事实源；用户可直接编辑 / 增删这些 txt（见 README「音素词典」一节）。
     """
-    d = DICT_DIR / lang
-    return d / "vowels.txt", d / "consonants.txt", d / "liquids.txt"
+    def table(name: str) -> pathlib.Path:
+        override = ROOT / "assets" / "dictionaries" / lang / name
+        return override if override.is_file() else DICT_DIR / lang / name
+
+    return table("vowels.txt"), table("consonants.txt"), table("liquids.txt")

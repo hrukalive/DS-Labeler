@@ -17,6 +17,7 @@ from core.notes import Note
 from core.paths import lang_dict
 from core.phonemes import PhonemeClassifier
 from core.sentence import SentenceData
+from engine.onnx_util import resample
 
 SAMPLE_RATE = 44100  # 固定 44.1k mono（与 build_dataset 输出一致）
 CSV_FIELDS = ["name", "ph_seq", "ph_dur", "ph_num", "note_seq", "note_dur", "note_slur",
@@ -102,7 +103,7 @@ def notes_to_columns(notes: list[Note]) -> tuple[list[str], list[str], list[str]
     """音符列表 → note_seq / note_dur / note_slur 三列。
 
     与 GAME 的 UpdateDiffSingerTranscriptionsCallback 格式一致：
-      - note_seq：休止记 `rest`，其余为 librosa.midi_to_note(cents=True) 的音名（如 `A#3+30`）
+      - note_seq：休止记 `rest`，其余为带音分的音名（如 `A#3+30`）
       - note_dur：整毫秒保留 3 位小数，编辑后不足毫秒的部分保留到微秒，避免累计漂移
       - note_slur：`0` / `1`
     """
@@ -118,9 +119,7 @@ def notes_to_columns(notes: list[Note]) -> tuple[list[str], list[str], list[str]
 def _write_wav(src: pathlib.Path, dst: pathlib.Path, samplerate: int) -> None:
     data, sr = sf.read(str(src), dtype="float32", always_2d=True)
     mono = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
-    if sr != samplerate:
-        import librosa
-        mono = librosa.resample(mono, orig_sr=sr, target_sr=samplerate)
+    mono = resample(mono, sr, samplerate)
     sf.write(str(dst), mono, samplerate)
 
 

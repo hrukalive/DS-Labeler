@@ -15,8 +15,7 @@ README「模型放置」节）；本仓库不打包权重。
     即**归一化开口度**（1 = 最大张口；0 附近 = 闭嘴）。
   · 帧率 = 16000 / 320 = **50 fps**，center=True → 第 i 帧 ↔ t = i/50 s（**无时间偏移**）。
 
-推理只需 onnxruntime，不需要 torch / torchaudio / librosa（重采样用 engine.onnx_util 的
-librosa 实现，仅在源采样率 != 44100 时才会用到）。
+源采样率 != 44100 时使用 engine.onnx_util.resample 重采样。
 缓存：`<工作目录>/curve/<句名>.npz`（curve / fps）。
 """
 from __future__ import annotations

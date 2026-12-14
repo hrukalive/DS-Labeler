@@ -2,6 +2,12 @@
 """数据模型：音符（钢琴窗）与音素（TextGrid 工作副本）。"""
 from __future__ import annotations
 
+import math
+
+import numpy as np
+
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
 
 class Note:
     """一个音符：时间区间 + MIDI 音高（浮点，保留 GAME 的 cents）+ slur + rest。
@@ -33,8 +39,12 @@ class Note:
         """导出用音符名（rest 或 `C4` / `A#3+30`）。"""
         if self.rest:
             return "rest"
-        import librosa
-        return librosa.midi_to_note(self.midi, unicode=False, cents=True)
+        if not math.isfinite(self.midi):
+            return ""
+        pitch = self.midi_int
+        # 保持既有 CSV 的音分舍入方式。
+        cents = int(100 * np.round(self.midi - pitch, 2))
+        return f"{NOTE_NAMES[pitch % 12]}{int(pitch / 12) - 1}{cents:+d}"
 
     def to_dict(self) -> dict:
         return {"start": round(self.start, 6), "end": round(self.end, 6),

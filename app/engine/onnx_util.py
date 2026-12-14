@@ -54,9 +54,13 @@ def make_session(model_path: str | pathlib.Path, prefer_gpu: bool = True,
 
 
 def resample(x: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    """librosa 重采样，返回 float32。"""
+    """单声道 SoXR HQ 重采样，按原有约定向上取整输出长度。"""
     x = np.asarray(x, dtype=np.float32)
     if orig_sr == target_sr:
         return x
-    import librosa
-    return librosa.resample(x, orig_sr=orig_sr, target_sr=target_sr).astype(np.float32)
+    import soxr
+    if not np.isfinite(x).all():
+        raise ValueError("音频采样必须为有限值")
+    y = soxr.resample(x, orig_sr, target_sr)
+    length = int(np.ceil(len(x) * (target_sr / orig_sr)))
+    return np.pad(y, (0, length - len(y))) if len(y) < length else y[:length]

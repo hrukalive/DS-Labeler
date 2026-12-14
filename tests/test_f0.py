@@ -10,10 +10,22 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
 from core.paths import RMVPE_MODEL
+from core.spectrogram import WINDOWS, spec_from_audio
 from engine.f0 import F0Extractor
+from engine.onnx_util import resample
 
 
 class F0Tests(unittest.TestCase):
+    def test_spectrum_and_resampled_length(self):
+        x = np.sin(2 * np.pi * 1000 * np.arange(16001) / 16000).astype(np.float32)
+        self.assertEqual(len(resample(x, 16000, 44100)), 44103)
+        for window in WINDOWS:
+            with self.subTest(window=window):
+                spec = spec_from_audio(x, 16000, scale="linear", window=window, db_max=100, mel_res=2)
+                self.assertEqual(spec.n_frames, 146)
+                self.assertAlmostEqual(spec.data[:, 128].argmax() * 8000 / (spec.n_rows - 1),
+                                       1000, delta=8)
+
     def test_rvc_mel_padding_and_local_pitch(self):
         extractor = F0Extractor("rmvpe.onnx")
         session = extractor._session = Mock()
@@ -41,6 +53,12 @@ class F0Tests(unittest.TestCase):
         self.assertAlmostEqual(float(f0[0]), 219.5, places=2)
         self.assertAlmostEqual(float(f0[2]), 31.7, places=2)
         self.assertAlmostEqual(float(f0[3]), 2005.497, places=2)
+
+        tone = 0.2 * np.sin(2 * np.pi * 220 * np.arange(1600) / 16000)
+        extractor.extract(tone.astype(np.float32), 16000)
+        mel = session.run.call_args.args[1]["input"][0]
+        # Reference log-mel from the original RVC frontend, edge and interior.
+        np.testing.assert_allclose(mel[11, [0, 5]], [-0.3731851, 1.1476052], atol=1e-5)
 
     def test_waveform_export_still_receives_audio_and_threshold(self):
         extractor = F0Extractor("rmvpe.onnx")

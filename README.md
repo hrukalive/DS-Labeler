@@ -28,6 +28,14 @@
 
 ## 快速开始
 
+### Windows 单文件版
+
+把 `DS-Labeler.exe` 和 `models/` 放在同一个可写目录，双击 EXE 即可，无需安装 Python。模型的目录结构见下表。更新程序时只需替换 EXE，保留同目录的模型、`app_settings.json` 和 `refurbish/`。
+
+四种语言的词典已内置。要自定义某一张表，把对应的 txt 放到 EXE 旁的 `assets/dictionaries/<语言>/`，同名文件会覆盖内置表。
+
+### 从源码运行
+
 需要 **Python ≥ 3.10**（已在 3.12 上验证）。
 
 ```bash
@@ -38,14 +46,31 @@ pip install -r requirements.txt
 |---|---|
 | `PySide6-Essentials` | 界面（Qt6；只要 Essentials） |
 | `textgrid` | 读取 Praat TextGrid 标注 |
-| `numpy` / `scipy` | 数值计算、信号处理 |
+| `numpy` | 数值计算、STFT 和 mel 频谱 |
+| `PyYAML` | 读取音素类型表 |
 | `soundfile` / `sounddevice` | 音频读写与播放 |
-| `librosa` | STFT / mel 频谱 |
+| `soxr` | 音频重采样 |
 | `onnxruntime-directml` | RMVPE / GAME / R3MOE 推理。GAME 可在 Windows 上使用 DX12 显卡。纯 CPU 环境换成 `onnxruntime`，其余不变 |
 
 > `onnxruntime` 必须在任何 Qt 绑定**之前**导入，否则会因 VC 运行时冲突报「DLL 初始化例程失败」。入口 `app/main.py` 已内置守卫，请勿打乱导入顺序。
 
 双击 `run.bat` 启动（依次解析环境变量 `DSLABELER_PY`、同目录 `python_path.txt`、`PATH` 上的 `python`）。
+
+### 从源码构建 Windows x64 单文件版
+
+本机验证环境为 Python 3.12 x64、VS 2022 C++ Build Tools 和 Windows SDK。在项目根目录运行以下命令。
+
+```bat
+python -m venv build\venv
+build\venv\Scripts\python.exe -m pip install -r requirements-build.txt
+build.bat
+```
+
+首次构建时按 Nuitka 提示下载依赖检测工具。后续可直接运行 `build.bat`，它只更新 `dist/DS-Labeler.exe`，不会复制或覆盖模型。首次使用时将模型按下表放在 `dist/models/`。
+
+`requirements-build.txt` 包含运行依赖，并固定 Nuitka、Zstandard 和 DirectML 运行时版本。该版本的 ONNX Runtime 已在 Python 扩展中包含推理引擎，因此脚本省略独立的 `onnxruntime.dll`。Nuitka 会提示该文件缺失，升级运行时后请重新验证。
+
+在命令提示符中运行 `start /wait "" dist\DS-Labeler.exe --self-test` 可用合成音检查词典、频谱、RMVPE、GAME 以及已安装的 R3MOE。成功时结果写入 `dist/.dsl/self-test.log`，异常见 `dist/.dsl/run.log`。
 
 ## 模型下载
 
@@ -54,13 +79,13 @@ pip install -r requirements.txt
 | 文件 | 放置位置 | 下载 |
 |---|---|---|
 | `rmvpe.onnx`（约 362 MB） | `models/rmvpe/rmvpe.onnx` | [RVC 项目的 RMVPE ONNX 导出](https://huggingface.co/lj1995/VoiceConversionWebUI/resolve/main/rmvpe.onnx) |
-| `GAME-1.0.3-medium-onnx/`（约 190 MB） | `engine/GAME-ONNX/` | [GAME release v1.0.3](https://github.com/openvpi/GAME/releases/tag/v1.0.3) |
+| `GAME-1.0.3-medium-onnx/`（约 190 MB） | `models/GAME-ONNX/` | [GAME release v1.0.3](https://github.com/openvpi/GAME/releases/tag/v1.0.3) |
 | `opec.onnx`（约 40 MB，可选） | `models/r3moe/opec.onnx` | [R3MOE](https://github.com/KakaruHayate/R3MOE)，需按上游 `export_onnx.py` 自行导出 |
 
 RMVPE 自动识别上表的 [RVC 导出](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI/blob/main/infer/rmvpe.py)（128 维 log-mel 输入），也支持直接输入 `waveform` 和 `threshold`、输出 `f0` 和 `uv` 的版本。
 
 `GAME-1.0.3-medium-onnx/` 下应有 `encoder.onnx`、`segmenter.onnx`、`estimator.onnx`、`dur2bd.onnx`、`bd2dur.onnx`、`config.json`。
-也可将这些文件直接放入 `engine/GAME-ONNX/`。
+也可将这些文件直接放入 `models/GAME-ONNX/`。旧版 `engine/GAME-ONNX/` 路径仍然可用。
 缺少 GAME 时仍能显示 RMVPE 提取的 F0。口型权重缺失只影响口型面板。
 
 ## 目录结构
@@ -68,7 +93,9 @@ RMVPE 自动识别上表的 [RVC 导出](https://github.com/RVC-Project/Retrieva
 ```
 DS-Labeler/
 ├── run.bat                 # 启动脚本
+├── build.bat               # Nuitka 单文件构建脚本
 ├── requirements.txt        # 运行依赖
+├── requirements-build.txt  # Windows 构建依赖（含运行依赖）
 ├── app/                    # 软件代码
 │   ├── main.py             #   入口（环境引导 + 导入顺序守卫 + 崩溃日志）
 │   ├── core/               #   数据模型与算法
@@ -98,7 +125,7 @@ DS-Labeler/
 │       └── game.py         #     GAME 音符生成（压缩时间轴映射）
 ├── models/rmvpe/           # RMVPE 权重（自备，见「模型下载」）
 ├── models/r3moe/           # R3MOE 口型权重（自备，见「模型下载」）
-├── engine/GAME-ONNX/       # GAME ONNX 模型（自备，见「模型下载」）
+├── models/GAME-ONNX/       # GAME ONNX 模型（自备，见「模型下载」）
 └── assets/dictionaries/    # 内置音素词典（可直接编辑，见使用手册）
 ```
 
@@ -126,7 +153,7 @@ DS-Labeler/
 | [R3MOE](https://github.com/KakaruHayate/R3MOE) | 口型（开口度）曲线 | 代码 **MPL-2.0**；权重需自行导出，不随源码分发 |
 | [DiffSinger](https://github.com/openvpi/DiffSinger) / [MakeDiffSinger](https://github.com/openvpi/MakeDiffSinger) | 数据格式与流水线约定 | 见各自仓库 |
 | [Qt for Python (PySide6)](https://doc.qt.io/qtforpython/) | 界面框架 | LGPLv3 |
-| numpy / scipy / librosa / soundfile / sounddevice / onnxruntime | 数值、音频、推理 | BSD / ISC / MIT 等 |
+| numpy / soxr / soundfile / sounddevice / onnxruntime / PyYAML | 数值、音频、推理、词典 | 见 [CREDITS.md](CREDITS.md) |
 
 **设计参考**：[VLabeler](https://github.com/sdercolin/vlabeler)（sdercolin，Apache-2.0）——界面布局与交互设计参考了它的部分方案；本软件是独立的 Python + Qt 实现，未复制其代码。
 

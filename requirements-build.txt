@@ -1,0 +1,8 @@
+# Windows x64 单文件版（Python 3.12）
+-r requirements.txt
+
+Nuitka==4.4.3
+zstandard==0.26.0
+
+# build.bat 省略独立的 onnxruntime.dll，升级后需重新验证三组模型。
+onnxruntime-directml==1.24.4

@@ -10,7 +10,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 
-from core.csv_io import read_csv_items, read_csv_names, write_csv
+from core.csv_io import parse_note_token, read_csv_items, read_csv_names, write_csv
 from core.export import ExportValidationError, export_dataset, export_ds
 from core.notes import Note
 from core.sentence import SentenceData
@@ -26,6 +26,12 @@ SOURCE = (
 
 
 class TranscriptionIOTests(unittest.TestCase):
+    def test_note_names_and_accidentals(self):
+        for token, exported in [("Bb3+30", "A#3+30"), ("Cb4", "B3+0"), ("C-1", "C-1+0"),
+                                ("F#5-5", "F#5-5"), ("rest", "rest")]:
+            midi, rest = parse_note_token(token)
+            self.assertEqual(Note(0, 1, midi, rest=rest).note_name(), exported)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

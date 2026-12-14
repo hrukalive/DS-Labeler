@@ -61,9 +61,9 @@ Copyright 2026 Aotianlinglong · <https://github.com/Aotianlinglong/DS-Labeler>
 | 包 | 用途 | 许可 |
 |---|---|---|
 | [Qt for Python (PySide6)](https://doc.qt.io/qtforpython/) | 界面框架（Qt6） | LGPLv3（Qt 另有商业许可可选） |
-| [numpy](https://numpy.org/) | 数值计算 | BSD-3-Clause |
-| [scipy](https://scipy.org/) | 信号处理 | BSD-3-Clause |
-| [librosa](https://librosa.org/) | STFT / mel 频谱 | ISC |
+| [numpy](https://numpy.org/) | 数值计算、STFT / mel 频谱 | BSD-3-Clause |
+| [Python-SoXR](https://github.com/dofuuz/python-soxr) | 音频重采样 | LGPL-2.1-or-later |
+| [PyYAML](https://pyyaml.org/) | 音素类型表 | MIT |
 | [soundfile](https://github.com/bastibe/python-soundfile) | 音频读写（libsndfile 绑定） | BSD-3-Clause |
 | [sounddevice](https://github.com/spatialaudio/python-sounddevice) | 音频播放（PortAudio 绑定） | MIT |
 | [onnxruntime](https://github.com/microsoft/onnxruntime) | 模型推理 | MIT |

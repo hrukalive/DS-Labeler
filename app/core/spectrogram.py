@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-频谱计算（纯 numpy/librosa，无 Qt 依赖，便于离线验证）。
+频谱计算（纯 NumPy，无 Qt 依赖，便于离线验证）。
 
 绘制方法（FFT / 窗函数 / 频率轴等的默认参数）：
   - FFT 间隔 hop = 110；窗长按采样率自适应（见 pick_n_fft，不暴露给设置面板）；
@@ -140,6 +140,38 @@ class SpecData:
         return self.data[:, f0:f1], f0 / self.fps, (f1 - 1) / self.fps
 
 
+def _window(name: str, size: int) -> np.ndarray:
+    """对称窗。Blackman-Harris 和 Flat-top 使用标准余弦系数。"""
+    if name == "bartlett":
+        return np.bartlett(size)
+    coefficients = {
+        "hann": (0.5, 0.5),
+        "hamming": (0.54, 0.46),
+        "blackman": (0.42, 0.50, 0.08),
+        "blackmanharris": (0.35875, 0.48829, 0.14128, 0.01168),
+        "flattop": (0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368),
+    }
+    phase = np.linspace(-np.pi, np.pi, size)
+    return sum(c * np.cos(k * phase) for k, c in enumerate(coefficients[name]))
+
+
+def magnitude_spectrum(y: np.ndarray, window: np.ndarray, hop: int,
+                       pad_mode: str = "constant") -> np.ndarray:
+    """居中 STFT 幅度谱，分块限制长录音的临时内存。"""
+    if hop <= 0 or not np.isfinite(y).all():
+        raise ValueError("帧移必须为正，音频采样必须为有限值")
+    size = len(window)
+    padded = np.pad(y, size // 2, mode=pad_mode)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, size)[::hop]
+    mag = np.empty((len(frames), size // 2 + 1), dtype=y.dtype)
+    for i in range(0, len(frames), 128):
+        spectrum = np.fft.rfft(frames[i:i + 128] * window)
+        if y.dtype == np.float32:
+            spectrum = spectrum.astype(np.complex64)
+        mag[i:i + 128] = np.abs(spectrum)
+    return mag.T
+
+
 def spec_from_audio(y: np.ndarray, sr: int, *, n_fft: int = N_FFT, hop: int = HOP,
                     window: str = WINDOW, max_freq: float = MAX_FREQ,
                     mel_res: float = MEL_RES, scale: str = "mel",
@@ -159,9 +191,6 @@ def spec_from_audio(y: np.ndarray, sr: int, *, n_fft: int = N_FFT, hop: int = HO
       7. 取行值 = floor/ceil 两 bin 线性插值，越界取 0
       8. 强度线性映射 [db_min, db_max] → [0,1]，先 clamp 无 gamma
     """
-    import librosa
-    from scipy.signal import get_window
-
     if not n_fft:
         n_fft = pick_n_fft(sr)                                        # 自适应窗长（见 pick_n_fft）
     y = np.asarray(y, dtype=np.float64).reshape(-1) * 32768.0        # PCM 整数标度
@@ -170,9 +199,7 @@ def spec_from_audio(y: np.ndarray, sr: int, *, n_fft: int = N_FFT, hop: int = HO
         return SpecData(np.zeros((1, 1), dtype=np.uint8), fps=fps, sr=sr,
                         hop=hop, n_rows=1, fmax=max_freq)
     wname = window if window in WINDOWS else WINDOW
-    win = get_window(wname, n_fft, fftbins=False)                    # 对称窗（sym=true）
-    spec = librosa.stft(y=y, n_fft=n_fft, hop_length=hop, window=win, center=True)
-    mag = np.abs(spec)                                                # (N/2+1, n_frames)
+    mag = magnitude_spectrum(y, _window(wname, n_fft), hop)
     db = 20.0 * np.log10(np.maximum(mag, 1e-12) / n_fft)              # 20log10(|X|/windowSize)
 
     # sr>44100 的音频常规做法是重采样到 44100 再算；这里直接把显示上限 clamp 到 Nyquist

@@ -8,6 +8,8 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+/build/
+/dist/
 
 # —— 模型权重（体积大，且各有自己的许可，不在本仓库分发）——
 /models/

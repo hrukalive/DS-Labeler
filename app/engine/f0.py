@@ -10,14 +10,28 @@ RMVPE F0 提取（ONNX，支持 RVC 的 mel 输入和内置前后处理的波形
 from __future__ import annotations
 
 import pathlib
+from functools import cache
 
 import numpy as np
 
+from core.spectrogram import magnitude_spectrum
 from engine.onnx_util import make_session, resample
 
 RMVPE_SR = 16000          # RMVPE 要求 16k
 RMVPE_HOP = 0.01          # 帧长 10ms
 RMVPE_THRESHOLD = 0.03    # 与 rmvpe 参考实现一致
+
+
+@cache
+def _mel_filters() -> np.ndarray:
+    """RVC 使用 128 个 HTK mel 三角滤波器，按 Slaney 方式做面积归一化。"""
+    # HTK mel 等间距等价于频率加 700 Hz 后等比取点。
+    edges = np.geomspace(30 + 700, 8000 + 700, 130) - 700
+    bins = np.fft.rfftfreq(1024, 1 / RMVPE_SR)
+    slopes = (bins - edges[:-1, None]) / np.diff(edges)[:, None]
+    weights = np.maximum(0, np.minimum(slopes[:-1], 1 - slopes[1:])).astype(np.float32)
+    weights *= (2 / (edges[2:] - edges[:-2]))[:, None]
+    return weights
 
 
 def _decode_salience(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -66,11 +80,9 @@ class F0Extractor:
     def _extract_rvc(self, x: np.ndarray, input_name: str,
                      output_name: str) -> tuple[np.ndarray, np.ndarray]:
         """RVC 的 ONNX 只包含网络，输入是固定参数的 log-mel 幅度谱。"""
-        import librosa
-
-        mel = librosa.feature.melspectrogram(
-            y=x, sr=RMVPE_SR, n_fft=1024, hop_length=round(RMVPE_SR * RMVPE_HOP), pad_mode="reflect",
-            power=1.0, n_mels=128, htk=True, fmin=30, fmax=8000)
+        # 模型用周期 Hann 窗，帧中心在 0、160、320… 采样点。
+        mag = magnitude_spectrum(x, np.hanning(1025)[:-1], round(RMVPE_SR * RMVPE_HOP), "reflect")
+        mel = _mel_filters() @ mag
         log_mel = np.log(np.maximum(mel, 1e-5))
         # 网络按 32 帧对齐，仅保留原始时间轴上的帧。
         frames = log_mel.shape[1]

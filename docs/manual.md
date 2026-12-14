@@ -130,7 +130,7 @@
 | `consonants.txt` | 辅音 / 声母 |
 | `liquids.txt` | 流音（多音节系统用，目前仅 en：`_r l r w y`） |
 
-内置 `zh` / `ja` / `en` / `yue` 四套。
+内置 `zh` / `ja` / `en` / `yue` 四套。Windows 单文件版把这些表打包在 EXE 里。可在 EXE 旁按上述路径放置自定义 txt，未覆盖的表继续使用内置内容。
 
 - **加音素**：写进对应语言的 `vowels.txt` / `consonants.txt` 即可（空格分隔）。
 - **删 / 改名**：直接改 txt；不在表里的音素会被标成 `unknown`，导入时高亮提示。
