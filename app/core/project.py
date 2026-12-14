@@ -22,7 +22,7 @@
       ├── <句名>.json            # 每句编辑数据（人工改过的才落盘）
       ├── f0/<句名>.npz          # F0 缓存（RMVPE 结果）
       └── curve/<句名>.npz       # 口型缓存（R3MOE 结果）
-  音符直接取 csv 的 note_seq/note_dur/note_slur（不做 GAME 推理）。
+  音符默认取 csv 的 note_seq/note_dur/note_slur，手动重跑 GAME 可更新当前句。
 
 两类工程的类型由**目录结构**判定（`detect_kind`）：
   wav/ + TextGrid/                      → standard

@@ -27,6 +27,8 @@ REFURBISH_DIR = pathlib.Path(
 # 推理模型
 RMVPE_MODEL = MODELS_DIR / "rmvpe" / "rmvpe.onnx"
 GAME_MODEL_DIR = ENGINE_DIR / "GAME-ONNX" / "GAME-1.0.3-medium-onnx"
+if not (GAME_MODEL_DIR / "config.json").is_file() and (GAME_MODEL_DIR.parent / "config.json").is_file():
+    GAME_MODEL_DIR = GAME_MODEL_DIR.parent
 # 口型（开口度）提取：R3MOE 的 ONNX 导出（自备，见 README/CREDITS）。
 # 上游：https://github.com/KakaruHayate/R3MOE（MPL-2.0）。本仓库不打包权重。
 MOUTH_MODEL = MODELS_DIR / "r3moe" / "opec.onnx"

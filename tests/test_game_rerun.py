@@ -1,0 +1,99 @@
+"""GAME should respect the edited phone groups without replacing newer edits."""
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
+
+import onnxruntime  # noqa: F401 - must load before Qt on Windows
+
+from core.notes import Note
+from core.project import KIND_REFURBISH, Project
+from core.sentence import SentenceData
+from core.textgrid_io import write_praat_textgrid
+from ui.worker import InferenceWorker
+
+
+class GameRerunTests(unittest.TestCase):
+    def test_rerun_uses_snapshot_and_leaves_cached_data_alone(self):
+        with TemporaryDirectory() as tmp, patch("core.project.REFURBISH_DIR", Path(tmp)):
+            project = Project(root=Path(tmp), kind=KIND_REFURBISH, wav_rel="wavs")
+            work = project.sentence_work_file("demo")
+            SentenceData("demo", [(0, 1, "a")], [Note(0, 1, 55)]).save(work)
+            saved = work.read_bytes()
+            project.f0_dir.mkdir()
+            pitch = project.f0_dir / "demo.npz"
+            pitch.write_bytes(b"cached")
+            data = SentenceData("demo", [(0, .4, "a"), (.4, 1, "b")],
+                                [Note(0, 1, 60)], ph_num=[1, 1])
+            worker = InferenceWorker(project)
+            results, failures = [], []
+            worker.sig_game.connect(lambda sd, notes: results.append((sd, notes)))
+            worker.sig_failed.connect(lambda _, error: failures.append(error))
+            with (
+                patch.object(worker, "start"),
+                patch.object(worker, "_read_wav", return_value=([], 44100)) as read,
+                patch("ui.worker.GameNoteAligner") as game,
+                patch("ui.worker.F0Extractor") as f0,
+            ):
+                worker.rerun_game(data)
+                data.phones[0] = (0, .4, "changed")
+                data.ph_num[:] = [2]
+                data.notes[0].midi = 65
+                game.return_value.align.return_value = [Note(0, .4, 61), Note(.4, 1, 63)]
+                worker.run()
+                self.assertEqual(failures, [])
+                (snapshot, notes), = results
+                self.assertEqual(snapshot.notes[0].midi, 60)
+                self.assertEqual([n.midi for n in notes], [61, 63])
+                read.assert_called_once_with(project.wav_file("demo"))
+                self.assertEqual(game.return_value.align.call_args.args[2:],
+                                 ([(0, .4, "a"), (.4, 1, "b")], [1, 1]))
+                game.return_value.align.return_value = []
+                worker.rerun_game(data)
+                worker.run()
+                self.assertEqual(len(results), 1)
+                self.assertIn("GAME", failures[0])
+                f0.assert_not_called()
+            self.assertEqual(work.read_bytes(), saved)
+            self.assertEqual(pitch.read_bytes(), b"cached")
+
+    def test_automatic_game_preserves_tiers_and_skips_stale_save(self):
+        with TemporaryDirectory() as tmp:
+            project = Project(root=Path(tmp))
+            project.tg_dir.mkdir()
+            project.f0_dir.mkdir(parents=True)
+            phones = [(0, .2, "m"), (.2, .6, "a"), (.6, 1, "SP")]
+            words = [(0, .6, "妈"), (.6, 1, "SP")]
+            texts = [(0, 1, "妈")]
+            worker = InferenceWorker(project)
+            with (
+                patch.object(worker, "_read_wav", return_value=([], 44100)),
+                patch.object(project, "make_classifier") as classifier,
+                patch("ui.worker.GameNoteAligner") as game,
+                patch("ui.worker.F0Extractor"),
+            ):
+                classifier.return_value.compute_ph_num.return_value = [2, 1]
+                for name in ("demo", "edited"):
+                    (project.f0_dir / f"{name}.npz").touch()
+                    work = project.sentence_work_file(name)
+                    write_praat_textgrid(project.tg_dir / f"{name}.TextGrid", 1, [
+                        ("texts", texts), ("words", words), ("phones", phones)])
+
+                    def align(*args, **kwargs):
+                        if name == "edited":
+                            SentenceData(name, [(0, 1, "new")]).save(work)
+                        return [Note(0, .6, 60), Note(.6, 1, 0, rest=True)]
+
+                    game.return_value.align.side_effect = align
+                    worker._process(name)
+                    classifier.return_value.compute_ph_num.assert_called_with(
+                        ["m", "a", "SP"], [2, 1])
+                    saved = SentenceData.load(work)
+                    if name == "edited":
+                        self.assertEqual(saved.phones, [(0, 1, "new")])
+                    else:
+                        self.assertEqual((saved.words, saved.texts, saved.ph_num),
+                                         (words, texts, [2, 1]))

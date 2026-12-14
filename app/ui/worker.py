@@ -4,13 +4,14 @@
 
 - 队列式：可随时 enqueue（支持插队，优先处理当前选中的句子）
 - 标准工程：`<根>/.dsl/<句名>.json`（音素 + 音符）、`<根>/.dsl/f0/<句名>.npz`（F0）
-- 翻新工程：**不跑 GAME**（音符直接取自 csv），只算 F0 → 缓存落软件根
+- 翻新工程：默认使用 csv 音符，只算 F0 → 缓存落软件根
   `refurbish/cache/<工程名>/f0/<句名>.npz`
-- 已存在缓存则秒过，不重跑
+- 手动重跑 GAME 时使用编辑快照，不读写缓存，由主线程决定是否采纳结果
 """
 from __future__ import annotations
 
 import collections
+import copy
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -18,9 +19,10 @@ import soundfile as sf
 from PySide6.QtCore import QThread, Signal
 
 from core.curve import FPS as CURVE_FPS, MouthCurveExtractor, save_curve
+from core.edit import word_phone_counts
 from core.paths import GAME_MODEL_DIR, MOUTH_MODEL, RMVPE_MODEL
 from core.sentence import SentenceData
-from core.textgrid_io import parse_textgrid
+from core.textgrid_io import parse_textgrid, tier_items
 from engine.f0 import F0Extractor, save_f0
 from engine.game import GameNoteAligner
 from engine.onnx_util import last_provider
@@ -29,14 +31,15 @@ from engine.onnx_util import last_provider
 class InferenceWorker(QThread):
     sig_progress = Signal(str, int, int)      # 当前句名, 已完成, 总数
     sig_sentence = Signal(str, object)        # 句名, SentenceData
+    sig_game = Signal(object, object)         # 输入快照, 重跑后的音符
     sig_failed = Signal(str, str)             # 句名, 错误
     sig_provider = Signal(str)                # 实际使用的推理设备
-    sig_idle = Signal()                       # 队列处理完毕
+    sig_idle = Signal(int)                    # 队列处理完毕，失败句数
 
     def __init__(self, project, parent=None):
         super().__init__(parent)
         self.project = project
-        self._queue: collections.deque[str] = collections.deque()
+        self._queue: collections.deque[str | SentenceData] = collections.deque()
         self._extractor: F0Extractor | None = None
         self._aligner: GameNoteAligner | None = None
         self._classifier = None
@@ -44,6 +47,8 @@ class InferenceWorker(QThread):
         self._announced = False
         self._warmed = False
         self._stop = False
+        # run 已退出循环、线程尚未结束时插入的任务也要执行。
+        self.finished.connect(self._start_pending)
 
     # ---- 队列管理（主线程调用） ---------------------------------======
     def enqueue(self, names, front: bool = False, skip_cached: bool = True) -> int:
@@ -62,9 +67,17 @@ class InferenceWorker(QThread):
                 if n not in self._queue:
                     self._queue.append(n)
         self._stop = False
-        if not self.isRunning():
-            self.start()
+        self._start_pending()
         return len(names)
+
+    def rerun_game(self, data: SentenceData) -> None:
+        self._queue.appendleft(copy.deepcopy(data))
+        self._stop = False
+        self._start_pending()
+
+    def _start_pending(self) -> None:
+        if self._queue and not self._stop and not self.isRunning():
+            self.start()
 
     def stop(self) -> None:
         self._stop = True
@@ -102,24 +115,41 @@ class InferenceWorker(QThread):
     # ---- 线程主体 -----------------------------------------------------
     def run(self) -> None:
         done = 0
+        failed = 0
         self._warmed = True
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dsl-f0")
         try:
-            self._warmup()
+            if not self._queue:
+                self._warmup()
             while self._queue and not self._stop:
-                name = self._queue.popleft()
+                job = self._queue.popleft()
+                project = self.project
+                if isinstance(job, SentenceData):
+                    try:
+                        audio, sr = self._read_wav(project.wav_file(job.name))
+                        notes, _ = self._game_notes(audio, sr, job)
+                        if self.project is project and not self._stop:
+                            self.sig_game.emit(job, notes)
+                    except Exception as e:
+                        if self.project is project and not self._stop:
+                            self.sig_failed.emit(job.name, f"GAME: {e}")
+                    continue
+                name = job
                 try:
                     sd = self._process(name)
-                    self.sig_sentence.emit(name, sd)
+                    if self.project is project and not self._stop:
+                        self.sig_sentence.emit(name, sd)
                 except Exception as e:  # 单句失败不拖垮整批
-                    self.sig_failed.emit(name, f"{type(e).__name__}: {e}")
+                    failed += 1
+                    if self.project is project and not self._stop:
+                        self.sig_failed.emit(name, f"{type(e).__name__}: {e}")
                 done += 1
                 self.sig_progress.emit(name, done, done + len(self._queue))
         finally:
             self._pool.shutdown(wait=True)
             self._pool = None
         if done:                       # 空队列（warmup 用）不发「预处理完成」
-            self.sig_idle.emit()
+            self.sig_idle.emit(failed)
 
     def _warmup(self) -> None:
         """预建会话 + 哑推理。`_stop`（用户关窗）时立刻放弃，别拖着进程退出。"""
@@ -148,7 +178,8 @@ class InferenceWorker(QThread):
         f0_path = proj.f0_dir / f"{name}.npz"
 
         sd: SentenceData | None = None
-        if work_path.exists():
+        modified = work_path.stat().st_mtime_ns if work_path.exists() else None
+        if modified is not None:
             try:
                 sd = SentenceData.load(work_path, name)
             except Exception:
@@ -171,9 +202,10 @@ class InferenceWorker(QThread):
 
         audio, sr = self._read_wav(wav_path)
         if sd is None:
-            sd = SentenceData(name=name, phones=self._phones_from_tg(name), notes=[])
-        if need_notes or need_f0:
-            self._ensure_models()      # 会话提前建好（避免两线程同时懒加载）
+            tg = parse_textgrid(proj.tg_dir / f"{name}.TextGrid")
+            sd = SentenceData(name, phones=tier_items(tg.phones),
+                              words=tier_items(tg.words), texts=tier_items(tg.texts))
+        self._ensure_models()          # 会话提前建好（避免两线程同时懒加载）
 
         # F0 与 GAME **并行**：F0 走 CPU、GAME 走 GPU，互不抢资源，
         # 单句墙钟从 (1.0 + 1.1)s 降到 ≈ max(1.0, 1.1)s。
@@ -183,22 +215,25 @@ class InferenceWorker(QThread):
                 fut = self._pool.submit(self._f0_to_cache, audio, sr, f0_path)
             else:                      # 非 run() 上下文（测试）→ 同步兜底
                 self._f0_to_cache(audio, sr, f0_path)
-        if need_notes:
-            sd.notes = self._game_notes(audio, sr, sd.phones)
-            sd.save(work_path)
-        if fut is not None:
-            fut.result()               # 等 F0 落盘；异常在此抛出（单句失败不拖垮整批）
+        try:
+            if need_notes:
+                sd.notes, sd.ph_num = self._game_notes(audio, sr, sd)
+                sd.game_required = False
+                # 推理期间可能已自动保存了编辑结果，不能用旧边界覆盖。
+                current = work_path.stat().st_mtime_ns if work_path.exists() else None
+                if self.project is proj and current == modified:
+                    sd.save(work_path)
+                elif current is not None:
+                    return SentenceData.load(work_path, name)
+        finally:
+            # GAME 失败时也等 F0 落盘，让主窗口在收到失败通知时能加载曲线。
+            if fut is not None:
+                fut.result()
         return sd
 
     def _f0_to_cache(self, audio: np.ndarray, sr: int, f0_path) -> None:
         f0, uv = self._extractor.extract(audio, sr)
         save_f0(f0_path, f0, uv)
-
-    def _phones_from_tg(self, name: str) -> list[tuple[float, float, str]]:
-        tg = self.project.tg_dir / f"{name}.TextGrid"
-        sd = parse_textgrid(tg)
-        return [(float(a), float(b), str(m))
-                for a, b, m in zip(sd.phones.xmins, sd.phones.xmaxs, sd.phones.marks)]
 
     def _read_wav(self, path) -> tuple[np.ndarray, int]:
         x, sr = sf.read(str(path), dtype="float32", always_2d=True)
@@ -208,34 +243,36 @@ class InferenceWorker(QThread):
             x = x[:, 0]
         return np.ascontiguousarray(x, dtype=np.float32), int(sr)
 
-    def _ensure_models(self) -> None:
-        if self._extractor is None:
+    def _ensure_models(self, game_only: bool = False) -> None:
+        if not game_only and self._extractor is None:
             # RMVPE 走 **CPU**：9s 音频 CPU 0.23s / DML 0.88s
             # （rmvpe.onnx 362MB，DML 把算子切来切去 + GPU↔CPU 拷贝，反而慢 4 倍）。
             # GAME 仍是 GPU 快（8 步 segmenter：DML 127ms/步 vs CPU 247ms/步）。
             self._extractor = F0Extractor(RMVPE_MODEL, prefer_gpu=False)
-        if self.project.is_refurbish:
-            return                     # 翻新工程不做 GAME → 不加载对齐器 / 分类器
-        if self._aligner is None:
+        if (game_only or not self.project.is_refurbish) and self._aligner is None:
             self._aligner = GameNoteAligner(GAME_MODEL_DIR, prefer_gpu=True)
-        if self._classifier is None:
-            self._classifier = self.project.make_classifier()
 
-    def _game_notes(self, audio: np.ndarray, sr: int,
-                    phones: list[tuple[float, float, str]]):
-        self._ensure_models()
-        if not self._announced:
-            self.sig_provider.emit(last_provider())
-            self._announced = True
-        ph_seq = [m for _, _, m in phones]
-        if not ph_seq:
-            return []
-        ph_num = self._classifier.compute_ph_num(ph_seq)
-        return self._aligner.align(
-            audio, sr, phones, ph_num,
+    def _game_notes(self, audio: np.ndarray, sr: int, sd: SentenceData):
+        ph_num = sd.ph_num
+        if not ph_num:
+            if self._classifier is None:
+                self._classifier = self.project.make_classifier()
+            ph_num = self._classifier.compute_ph_num(
+                [m for _, _, m in sd.phones], word_phone_counts(sd.phones, sd.words))
+        if not ph_num or min(ph_num) <= 0 or sum(ph_num) != len(sd.phones):
+            raise ValueError("ph_num 与音素数不匹配")
+        self._ensure_models(game_only=True)
+        notes = self._aligner.align(
+            audio, sr, sd.phones, ph_num,
             uv_vocab=set(self.project.uv_vocab),
             lang=self.project.main_lang,
         )
+        if not notes:
+            raise ValueError("GAME 未生成音符")
+        if not self._announced:
+            self.sig_provider.emit(last_provider())
+            self._announced = True
+        return notes, ph_num
 
 
 class MouthCurveWorker(QThread):
